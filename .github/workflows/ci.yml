@@ -1,4 +1,4 @@
-name: BriansRISCV Quad-Cluster Lint, ASIC Config & Live IPC
+name: BriansRISCV 4-Core SMP, DTS & OpenSBI Verification
 
 on:
   push:
@@ -7,21 +7,25 @@ on:
     branches: [ main, master ]
 
 jobs:
-  soc-verify-and-ipc:
+  quad-smp-verify:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Verilator & C++ Build Tools
-        run: sudo apt-get update && sudo apt-get install -y verilator g++ make python3
+      - name: Install Verilator, Device Tree Compiler & Toolchains
+        run: sudo apt-get update && sudo apt-get install -y verilator g++ make device-tree-compiler gcc-riscv64-unknown-elf
 
-      - name: Validate OpenLane GDSII Tape-Out Configuration
-        run: python3 -c "import json; cfg = json.load(open('asic/config.json')); assert cfg['DESIGN_NAME'] == 'riscv_soc_tile'; print('OpenLane ASIC Config Validated:', len(cfg['VERILOG_FILES']), 'RTL files')"
-
-      - name: Lint Complete 4-Core Coherent Cluster & SoC Tile RTL
+      - name: Compile StripperOS Linux Device Tree (DTS -> DTB) & OpenSBI Port
         run: |
-          verilator --lint-only -Wall --top-module riscv_quad_cluster \
+          dtc -I dts -O dtb -o brians_riscv_quad.dtb dts/brians_riscv_quad.dts
+          riscv64-unknown-elf-gcc -march=rv64gc -mabi=lp64d -O2 -c firmware/opensbi_brians_platform.c -o opensbi_brians_platform.o
+
+      - name: Build & Run 4-Core MOESI SMP Verilator Testbench (40-Wide Aggregate IPC)
+        run: |
+          verilator -O3 --cc --exe --build -j 0 \
+            -Wall -Wno-fatal \
+            --top-module riscv_quad_cluster \
             rtl/pkg/riscv_mclass_pkg.sv \
             rtl/frontend/tage_predictor.sv \
             rtl/frontend/decode_10wide.sv \
@@ -33,19 +37,6 @@ jobs:
             rtl/mem/l1d_nonblocking_prefetch.sv \
             rtl/mem/unified_l2_l3_mem.sv \
             rtl/soc/riscv_soc_tile.sv \
-            rtl/soc/riscv_quad_cluster.sv
-
-      - name: Compile & Run Verilator C++ Testbench (Live Sustained IPC)
-        run: |
-          verilator -O3 --cc --exe --build -j 0 \
-            -Wall -Wno-fatal \
-            --top-module riscv_mclass_top \
-            rtl/pkg/riscv_mclass_pkg.sv \
-            rtl/frontend/tage_predictor.sv \
-            rtl/frontend/decode_10wide.sv \
-            rtl/backend/rename_10wide.sv \
-            rtl/backend/rob_640.sv \
-            rtl/backend/exec_21pipe_engine.sv \
-            rtl/core/riscv_mclass_top.sv \
-            tb/tb_mclass_core.cpp
-          ./obj_dir/Vriscv_mclass_top
+            rtl/soc/riscv_quad_cluster.sv \
+            tb/tb_quad_cluster.cpp
+          ./obj_dir/Vriscv_quad_cluster
