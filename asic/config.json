@@ -1,0 +1,30 @@
+{
+  "DESIGN_NAME": "riscv_soc_tile",
+  "VERILOG_FILES": [
+    "dir::../rtl/pkg/riscv_mclass_pkg.sv",
+    "dir::../rtl/frontend/tage_predictor.sv",
+    "dir::../rtl/frontend/decode_10wide.sv",
+    "dir::../rtl/backend/rename_10wide.sv",
+    "dir::../rtl/backend/rob_640.sv",
+    "dir::../rtl/backend/exec_21pipe_engine.sv",
+    "dir::../rtl/core/riscv_mclass_top.sv",
+    "dir::../rtl/mem/mmu_sv48_tlb.sv",
+    "dir::../rtl/mem/l1d_nonblocking_prefetch.sv",
+    "dir::../rtl/mem/unified_l2_l3_mem.sv",
+    "dir::../rtl/soc/riscv_soc_tile.sv"
+  ],
+  "USE_SLANG": true,
+  "CLOCK_PORT": "clk",
+  "CLOCK_PERIOD": 2.0,
+  "FP_SIZING": "relative",
+  "FP_CORE_UTIL": 45,
+  "PL_TARGET_DENSITY_PCT": 50,
+  "SYNTH_STRATEGY": "DELAY 1",
+  "SYNTH_BUFFERING": true,
+  "SYNTH_SIZING": true,
+  "ROUTING_CORES": 8,
+  "RUN_LINTER": true,
+  "RUN_KLAYOUT_XOR": true,
+  "RUN_MAGIC_DRC": true,
+  "RUN_LVS": true
+}
