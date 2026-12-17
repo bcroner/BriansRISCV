@@ -1,0 +1,28 @@
+name: OpenLane 2 RTL-to-GDSII Silicon Tape-Out
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'asic/config.json'
+
+jobs:
+  openlane-gdsii:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run OpenLane 2 RTL-to-GDSII Flow (sky130A)
+        uses: efabless/openlane2-action@v2.1.9
+        with:
+          config_file: asic/config.json
+          pdk: sky130A
+
+      - name: Upload Tape-Out GDSII & Signoff Reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: BriansRISCV-GDSII-Tapeout
+          path: |
+            asic/runs/**/final/gds/*.gds
+            asic/runs/**/final/metrics.json
