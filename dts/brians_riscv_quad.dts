@@ -1,0 +1,127 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    compatible = "bcroner,brians-riscv-quad", "riscv-virtio";
+    model = "BriansRISCV 4-Core M-Class SoC (StripperOS Edition)";
+
+    chosen {
+        bootargs = "console=ttyS0,115200 earlycon=sbi root=/dev/ram0 rw init=/sbin/init";
+        stdout-path = "/soc/serial@10000000:115200";
+    };
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        timebase-frequency = <100000000>; // 100 MHz architectural timer
+
+        cpu0: cpu@0 {
+            device_type = "cpu";
+            reg = <0>;
+            status = "okay";
+            compatible = "bcroner,brians-mclass", "riscv";
+            riscv,isa = "rv64imafdcv_zba_zbb_zbc_zbs";
+            mmu-type = "riscv,sv48";
+            clock-frequency = <3800000000>; // 3.8 GHz target tape-out clock
+            i-cache-size = <131072>;        // 128 KB L1I
+            d-cache-size = <65536>;         // 64 KB Non-Blocking L1D
+            cpu0_intc: interrupt-controller {
+                #interrupt-cells = <1>;
+                interrupt-controller;
+                compatible = "riscv,cpu-intc";
+            };
+        };
+
+        cpu1: cpu@1 {
+            device_type = "cpu";
+            reg = <1>;
+            status = "okay";
+            compatible = "bcroner,brians-mclass", "riscv";
+            riscv,isa = "rv64imafdcv_zba_zbb_zbc_zbs";
+            mmu-type = "riscv,sv48";
+            clock-frequency = <3800000000>;
+            cpu1_intc: interrupt-controller {
+                #interrupt-cells = <1>;
+                interrupt-controller;
+                compatible = "riscv,cpu-intc";
+            };
+        };
+
+        cpu2: cpu@2 {
+            device_type = "cpu";
+            reg = <2>;
+            status = "okay";
+            compatible = "bcroner,brians-mclass", "riscv";
+            riscv,isa = "rv64imafdcv_zba_zbb_zbc_zbs";
+            mmu-type = "riscv,sv48";
+            clock-frequency = <3800000000>;
+            cpu2_intc: interrupt-controller {
+                #interrupt-cells = <1>;
+                interrupt-controller;
+                compatible = "riscv,cpu-intc";
+            };
+        };
+
+        cpu3: cpu@3 {
+            device_type = "cpu";
+            reg = <3>;
+            status = "okay";
+            compatible = "bcroner,brians-mclass", "riscv";
+            riscv,isa = "rv64imafdcv_zba_zbb_zbc_zbs";
+            mmu-type = "riscv,sv48";
+            clock-frequency = <3800000000>;
+            cpu3_intc: interrupt-controller {
+                #interrupt-cells = <1>;
+                interrupt-controller;
+                compatible = "riscv,cpu-intc";
+            };
+        };
+    };
+
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x4 0x00000000>; // 16 GB Unified LPDDR5X / HBM3e
+    };
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        compatible = "simple-bus";
+        ranges;
+
+        clint@2000000 {
+            compatible = "riscv,clint0";
+            reg = <0x0 0x02000000 0x0 0x10000>;
+            interrupts-extended = <
+                &cpu0_intc 3 &cpu0_intc 7
+                &cpu1_intc 3 &cpu1_intc 7
+                &cpu2_intc 3 &cpu2_intc 7
+                &cpu3_intc 3 &cpu3_intc 7
+            >;
+        };
+
+        plic@c000000 {
+            #interrupt-cells = <1>;
+            compatible = "riscv,plic0";
+            reg = <0x0 0x0c000000 0x0 0x4000000>;
+            riscv,ndev = <64>;
+            interrupt-controller;
+            interrupts-extended = <
+                &cpu0_intc 11 &cpu0_intc 9
+                &cpu1_intc 11 &cpu1_intc 9
+                &cpu2_intc 11 &cpu2_intc 9
+                &cpu3_intc 11 &cpu3_intc 9
+            >;
+        };
+
+        serial@10000000 {
+            compatible = "ns16550a";
+            reg = <0x0 0x10000000 0x0 0x100>;
+            clock-frequency = <50000000>;
+            interrupt-parent = <&plic>;
+            interrupts = <10>;
+            reg-shift = <0>;
+        };
+    };
+};
