@@ -1,4 +1,4 @@
-name: BriansRISCV M-Class RTL Lint & Live IPC Simulation
+name: BriansRISCV SoC Tile Lint, ASIC Config & Live IPC
 
 on:
   push:
@@ -7,18 +7,21 @@ on:
     branches: [ main, master ]
 
 jobs:
-  rtl-sim-and-ipc:
+  soc-verify-and-ipc:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install Verilator & C++ Build Tools
-        run: sudo apt-get update && sudo apt-get install -y verilator g++ make
+        run: sudo apt-get update && sudo apt-get install -y verilator g++ make python3
 
-      - name: Lint All Core + Sv48 MMU + L1/L2/L3 Cache RTL Modules
+      - name: Validate OpenLane GDSII Tape-Out Configuration
+        run: python3 -c "import json; cfg = json.load(open('asic/config.json')); assert cfg['DESIGN_NAME'] == 'riscv_soc_tile'; print('OpenLane ASIC Config Validated:', len(cfg['VERILOG_FILES']), 'RTL files')"
+
+      - name: Lint Complete Tape-Out SoC Tile (riscv_soc_tile)
         run: |
-          verilator --lint-only -Wall \
+          verilator --lint-only -Wall --top-module riscv_soc_tile \
             rtl/pkg/riscv_mclass_pkg.sv \
             rtl/frontend/tage_predictor.sv \
             rtl/frontend/decode_10wide.sv \
@@ -28,9 +31,10 @@ jobs:
             rtl/core/riscv_mclass_top.sv \
             rtl/mem/mmu_sv48_tlb.sv \
             rtl/mem/l1d_nonblocking_prefetch.sv \
-            rtl/mem/unified_l2_l3_mem.sv
+            rtl/mem/unified_l2_l3_mem.sv \
+            rtl/soc/riscv_soc_tile.sv
 
-      - name: Compile & Run Verilator C++ Testbench (Measure Live Sustained IPC)
+      - name: Compile & Run Verilator C++ Testbench (Live Sustained IPC)
         run: |
           verilator -O3 --cc --exe --build -j 0 \
             -Wall -Wno-fatal \
