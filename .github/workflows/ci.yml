@@ -1,0 +1,28 @@
+name: BriansRISCV M-Class RTL Lint & Verification
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  rtl-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Verilator
+        run: sudo apt-get update && sudo apt-get install -y verilator
+
+      - name: Lint Complete M-Class RISC-V RTL (10-Wide Frontend + 640-ROB + 21-Pipe Backend)
+        run: |
+          verilator --lint-only -Wall --top-module riscv_mclass_top \
+            rtl/pkg/riscv_mclass_pkg.sv \
+            rtl/frontend/tage_predictor.sv \
+            rtl/frontend/decode_10wide.sv \
+            rtl/backend/rename_10wide.sv \
+            rtl/backend/rob_640.sv \
+            rtl/backend/exec_21pipe_engine.sv \
+            rtl/core/riscv_mclass_top.sv
