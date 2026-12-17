@@ -1,4 +1,4 @@
-name: BriansRISCV SoC Tile Lint, ASIC Config & Live IPC
+name: BriansRISCV Quad-Cluster Lint, ASIC Config & Live IPC
 
 on:
   push:
@@ -19,9 +19,9 @@ jobs:
       - name: Validate OpenLane GDSII Tape-Out Configuration
         run: python3 -c "import json; cfg = json.load(open('asic/config.json')); assert cfg['DESIGN_NAME'] == 'riscv_soc_tile'; print('OpenLane ASIC Config Validated:', len(cfg['VERILOG_FILES']), 'RTL files')"
 
-      - name: Lint Complete Tape-Out SoC Tile (riscv_soc_tile)
+      - name: Lint Complete 4-Core Coherent Cluster & SoC Tile RTL
         run: |
-          verilator --lint-only -Wall --top-module riscv_soc_tile \
+          verilator --lint-only -Wall --top-module riscv_quad_cluster \
             rtl/pkg/riscv_mclass_pkg.sv \
             rtl/frontend/tage_predictor.sv \
             rtl/frontend/decode_10wide.sv \
@@ -32,7 +32,8 @@ jobs:
             rtl/mem/mmu_sv48_tlb.sv \
             rtl/mem/l1d_nonblocking_prefetch.sv \
             rtl/mem/unified_l2_l3_mem.sv \
-            rtl/soc/riscv_soc_tile.sv
+            rtl/soc/riscv_soc_tile.sv \
+            rtl/soc/riscv_quad_cluster.sv
 
       - name: Compile & Run Verilator C++ Testbench (Live Sustained IPC)
         run: |
