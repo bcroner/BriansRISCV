@@ -1,4 +1,4 @@
-name: BriansRISCV 4-Core SMP, DTS & OpenSBI Verification
+name: BriansRISCV verification
 
 on:
   push:
@@ -7,36 +7,29 @@ on:
     branches: [ main, master ]
 
 jobs:
-  quad-smp-verify:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Verilator, Device Tree Compiler & Toolchains
+      - name: Install Verilator, device tree compiler and RISC-V toolchain
         run: sudo apt-get update && sudo apt-get install -y verilator g++ make device-tree-compiler gcc-riscv64-unknown-elf
 
-      - name: Compile StripperOS Linux Device Tree (DTS -> DTB) & OpenSBI Port
-        run: |
-          dtc -I dts -O dtb -o brians_riscv_quad.dtb dts/brians_riscv_quad.dts
-          riscv64-unknown-elf-gcc -march=rv64gc -mabi=lp64d -O2 -c firmware/opensbi_brians_platform.c -o opensbi_brians_platform.o
+      - name: Device tree and firmware
+        run: make dtb fw
 
-      - name: Build & Run 4-Core MOESI SMP Verilator Testbench (40-Wide Aggregate IPC)
-        run: |
-          verilator -O3 --cc --exe --build -j 0 \
-            -Wall -Wno-fatal \
-            --top-module riscv_quad_cluster \
-            rtl/pkg/riscv_mclass_pkg.sv \
-            rtl/frontend/tage_predictor.sv \
-            rtl/frontend/decode_10wide.sv \
-            rtl/backend/rename_10wide.sv \
-            rtl/backend/rob_640.sv \
-            rtl/backend/exec_21pipe_engine.sv \
-            rtl/core/riscv_mclass_top.sv \
-            rtl/mem/mmu_sv48_tlb.sv \
-            rtl/mem/l1d_nonblocking_prefetch.sv \
-            rtl/mem/unified_l2_l3_mem.sv \
-            rtl/soc/riscv_soc_tile.sv \
-            rtl/soc/riscv_quad_cluster.sv \
-            tb/tb_quad_cluster.cpp
-          ./obj_dir/Vriscv_quad_cluster
+      - name: Lint (all warnings are errors)
+        run: make lint
+
+      - name: Build the 4-core cluster simulator
+        run: make build
+
+      - name: Random programs, every instruction checked against the reference ISS
+        run: make random COUNT=20
+
+      - name: Official riscv-tests (rv64ui, rv64um, rv64mi)
+        run: make isa
+
+      - name: Bare-metal C on four harts
+        run: make sw
