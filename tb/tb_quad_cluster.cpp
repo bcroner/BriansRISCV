@@ -1,105 +1,88 @@
+// BriansRISCV cluster testbench.
+//
+//   Vriscv_quad_cluster +elf=prog.elf [+elf=...]    run ELF programs (riscv-tests, C)
+//   Vriscv_quad_cluster +random=SEED [+count=N] [+items=N]
+//                                                   run N random programs on every hart
+// Every retired instruction is checked against the reference ISS.
+#include <cinttypes>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
 #include "Vriscv_quad_cluster.h"
-#include "verilated.h"
-#include <cassert>
-#include <cstdint>
-#include <iomanip>
-#include <iostream>
+#include "brv_harness.hpp"
+#include "rvgen.hpp"
+
+#ifndef BRV_NUM_CORES
+#define BRV_NUM_CORES 4
+#endif
+
+static RunResult run_image(Harness& H, uint64_t tohost, uint64_t max_cycles) {
+    auto ctx = std::make_unique<VerilatedContext>();
+    auto top = std::make_unique<Vriscv_quad_cluster>(ctx.get());
+    RunResult r = H.run(top.get(), tohost, max_cycles);
+    top->final();
+    return r;
+}
+
+static void report(const std::string& name, const RunResult& r) {
+    printf("%-36s %s  cycles %8" PRIu64 "  retired %8" PRIu64 "  IPC(all harts) %5.2f  traps %5" PRIu64 "  irqs %4" PRIu64 "%s%s\n",
+           name.c_str(), r.pass ? "PASS" : "FAIL", r.cycles, r.retired,
+           r.cycles ? double(r.retired) / double(r.cycles) : 0.0, r.traps, r.irqs,
+           r.pass ? "" : "  ", r.pass ? "" : r.why.c_str());
+}
 
 int main(int argc, char** argv) {
-    Verilated::commandArgs(argc, argv);
-    auto* top = new Vriscv_quad_cluster;
+    std::vector<std::string> elfs;
+    long long seed = -1;
+    unsigned count = 1, items = 300;
+    uint64_t max_cycles = 2000000;
+    bool verbose = false;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a.rfind("+elf=", 0) == 0) elfs.push_back(a.substr(5));
+        else if (a.rfind("+random=", 0) == 0) seed = std::stoll(a.substr(8));
+        else if (a.rfind("+count=", 0) == 0) count = unsigned(std::stoul(a.substr(7)));
+        else if (a.rfind("+items=", 0) == 0) items = unsigned(std::stoul(a.substr(7)));
+        else if (a.rfind("+maxcycles=", 0) == 0) max_cycles = std::stoull(a.substr(11));
+        else if (a == "+verbose") verbose = true;
+    }
+    if (elfs.empty() && seed < 0) seed = 1;
 
-    auto tick = [&]() {
-        top->clk = 0;
-        top->eval();
-        top->clk = 1;
-        top->eval();
-    };
+    unsigned failures = 0, runs = 0;
+    uint64_t total_cycles = 0, total_retired = 0;
 
-    // Reset cluster (4 cores, Sv48 bare mode initially, ready memory bus)
-    top->rst_n = 0;
-    top->sfence_vma_i = 0;
-    top->vm_enable_i = 0;
-    top->ptw_fill_valid_i = 0;
-    top->mem_axi_arready_i = 1;
-    top->mem_axi_rvalid_i = 0;
-    for (int c = 0; c < 4; ++c) top->fetch_valid_i[c] = 0;
+    for (auto& e : elfs) {
+        Harness H(BRV_NUM_CORES);
+        H.verbose = verbose;
+        uint64_t tohost = 0;
+        if (!H.load_elf(e, tohost)) { printf("cannot load %s\n", e.c_str()); return 2; }
+        RunResult r = run_image(H, tohost, max_cycles);
+        std::string name = e.substr(e.find_last_of('/') + 1);
+        report(name, r);
+        if (!r.uart.empty() && !verbose) printf("    uart: %s\n", r.uart.c_str());
+        ++runs;
+        failures += !r.pass;
+        total_cycles += r.cycles;
+        total_retired += r.retired;
+    }
 
-    for (int i = 0; i < 4; ++i) tick();
-    top->rst_n = 1;
-    tick();
-
-    const uint64_t bundles_per_core = 30;
-    uint64_t total_cycles = 0;
-    uint64_t cluster_retired_uops = 0;
-    uint64_t mem_read_requests = 0;
-
-    for (uint64_t b = 0; b < bundles_per_core; ++b) {
-        // Drive 10 instructions/cycle into ALL 4 cores simultaneously (40 instructions/cycle aggregate)
-        for (int c = 0; c < 4; ++c) {
-            if (top->core_stall_o & (1U << c)) {
-                top->fetch_valid_i[c] = 0;
-                continue;
-            }
-            top->fetch_valid_i[c] = 0x3FF; // 10 lanes active
-            for (int lane = 0; lane < 10; ++lane) {
-                const uint64_t pc = 0x80000000ULL + ((b * 10 + lane) * 4);
-                top->fetch_pc_i[c][lane] = pc;
-
-                if (lane == 0 && b == 5) {
-                    // Shared physical line 0x80001000 accessed by Core 0 first, then snooped by Cores 1..3
-                    top->fetch_inst_i[c][lane] = (0x000U << 20) | (1U << 15) | (3U << 12) | (6U << 7) | 0x03U;
-                } else {
-                    // 64-bit ADD x(lane+8), x1, x2
-                    const uint32_t rd = static_cast<uint32_t>(lane + 8);
-                    top->fetch_inst_i[c][lane] = (2U << 20) | (1U << 15) | (rd << 7) | 0x33U;
-                }
-            }
-        }
-
-        // Respond to external unified memory read on next cycle
-        bool pending_mem = (top->mem_axi_arvalid_o != 0);
-        uint64_t pending_addr = top->mem_axi_araddr_o;
-        uint8_t  pending_id   = top->mem_axi_arid_o;
-        if (pending_mem) ++mem_read_requests;
-
-        tick();
-        ++total_cycles;
-
-        if (pending_mem) {
-            top->mem_axi_rvalid_i = 1;
-            top->mem_axi_raddr_i  = pending_addr;
-            top->mem_axi_rid_i    = pending_id;
-            for (int w = 0; w < 16; ++w) top->mem_axi_rdata_i[w] = 0xDEADBEEFU ^ w;
-        } else {
-            top->mem_axi_rvalid_i = 0;
-        }
-
-        for (int c = 0; c < 4; ++c) {
-            cluster_retired_uops += __builtin_popcount(top->commit_valid_o[c]);
+    if (seed >= 0) {
+        for (unsigned k = 0; k < count; ++k) {
+            Harness H(BRV_NUM_CORES);
+            rvgen::Gen g(uint64_t(seed) + k, BRV_NUM_CORES);
+            for (auto& kv : g.build(items)) H.add_word(kv.first, kv.second);
+            RunResult r = run_image(H, 0, max_cycles);
+            report("random seed " + std::to_string(uint64_t(seed) + k), r);
+            ++runs;
+            failures += !r.pass;
+            total_cycles += r.cycles;
+            total_retired += r.retired;
         }
     }
 
-    // Drain remaining ROB entries across all 4 cores
-    for (int c = 0; c < 4; ++c) top->fetch_valid_i[c] = 0;
-    top->mem_axi_rvalid_i = 0;
-    for (int drain = 0; drain < 12; ++drain) {
-        tick();
-        ++total_cycles;
-        for (int c = 0; c < 4; ++c) {
-            cluster_retired_uops += __builtin_popcount(top->commit_valid_o[c]);
-        }
-    }
-
-    const double aggregate_ipc = static_cast<double>(cluster_retired_uops) / static_cast<double>(total_cycles);
-    std::cout << std::fixed << std::setprecision(2)
-              << "BriansRISCV 4-Core MOESI SMP Cluster Verification\n"
-              << "  Cluster Cycles:              " << total_cycles << "\n"
-              << "  Total Retired Micro-Ops:     " << cluster_retired_uops << "\n"
-              << "  Off-Chip DRAM Reads:         " << mem_read_requests << " (MOESI snooping absorbed shared hits)\n"
-              << "  Aggregate Cluster IPC:       " << aggregate_ipc << " instructions/cycle (4x M-Class Cores)\n";
-
-    assert(cluster_retired_uops == (bundles_per_core * 40));
-    delete top;
-    return 0;
+    printf("%u run(s), %u failure(s); %" PRIu64 " instructions checked in %" PRIu64 " cycles\n", runs, failures,
+           total_retired, total_cycles);
+    return failures ? 1 : 0;
 }

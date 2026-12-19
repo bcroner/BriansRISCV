@@ -21,11 +21,9 @@
             reg = <0>;
             status = "okay";
             compatible = "bcroner,brians-mclass", "riscv";
-            riscv,isa = "rv64imafdcv_zba_zbb_zbc_zbs";
-            mmu-type = "riscv,sv48";
+            riscv,isa = "rv64im_zicsr_zifencei";
             clock-frequency = <3800000000>; // 3.8 GHz target tape-out clock
-            i-cache-size = <131072>;        // 128 KB L1I
-            d-cache-size = <65536>;         // 64 KB Non-Blocking L1D
+            d-cache-size = <8192>;          // 8 KB write-through L1D
             cpu0_intc: interrupt-controller {
                 #interrupt-cells = <1>;
                 interrupt-controller;
@@ -38,8 +36,7 @@
             reg = <1>;
             status = "okay";
             compatible = "bcroner,brians-mclass", "riscv";
-            riscv,isa = "rv64imafdcv_zba_zbb_zbc_zbs";
-            mmu-type = "riscv,sv48";
+            riscv,isa = "rv64im_zicsr_zifencei";
             clock-frequency = <3800000000>;
             cpu1_intc: interrupt-controller {
                 #interrupt-cells = <1>;
@@ -53,8 +50,7 @@
             reg = <2>;
             status = "okay";
             compatible = "bcroner,brians-mclass", "riscv";
-            riscv,isa = "rv64imafdcv_zba_zbb_zbc_zbs";
-            mmu-type = "riscv,sv48";
+            riscv,isa = "rv64im_zicsr_zifencei";
             clock-frequency = <3800000000>;
             cpu2_intc: interrupt-controller {
                 #interrupt-cells = <1>;
@@ -68,8 +64,7 @@
             reg = <3>;
             status = "okay";
             compatible = "bcroner,brians-mclass", "riscv";
-            riscv,isa = "rv64imafdcv_zba_zbb_zbc_zbs";
-            mmu-type = "riscv,sv48";
+            riscv,isa = "rv64im_zicsr_zifencei";
             clock-frequency = <3800000000>;
             cpu3_intc: interrupt-controller {
                 #interrupt-cells = <1>;
@@ -81,7 +76,7 @@
 
     memory@80000000 {
         device_type = "memory";
-        reg = <0x0 0x80000000 0x4 0x00000000>; // 16 GB Unified LPDDR5X / HBM3e
+        reg = <0x0 0x80000000 0x0 0x00800000>; // 8 MB RAM (simulation model)
     };
 
     soc {
@@ -101,26 +96,10 @@
             >;
         };
 
-        plic@c000000 {
-            #interrupt-cells = <1>;
-            compatible = "riscv,plic0";
-            reg = <0x0 0x0c000000 0x0 0x4000000>;
-            riscv,ndev = <64>;
-            interrupt-controller;
-            interrupts-extended = <
-                &cpu0_intc 11 &cpu0_intc 9
-                &cpu1_intc 11 &cpu1_intc 9
-                &cpu2_intc 11 &cpu2_intc 9
-                &cpu3_intc 11 &cpu3_intc 9
-            >;
-        };
-
         serial@10000000 {
             compatible = "ns16550a";
             reg = <0x0 0x10000000 0x0 0x100>;
             clock-frequency = <50000000>;
-            interrupt-parent = <&plic>;
-            interrupts = <10>;
             reg-shift = <0>;
         };
     };

@@ -1,189 +1,247 @@
+// BriansRISCV quad-core cluster.
+//
+//   * NUM_CORES tiles (core + L1D), each with hart id = its index
+//   * a round-robin bus: one memory transaction per cycle (line refill, word
+//     read or byte-masked write); every RAM store is broadcast to all L1Ds
+//   * RAM at RAM_BASE (behavioral model, preloaded through load_*_i)
+//   * CLINT at 0x0200_0000 (msip, mtimecmp, mtime), 16550-style UART transmit
+//     register at 0x1000_0000, a test finisher at 0x0010_0000 (write 0x5555
+//     to pass, (code << 16) | 0x3333 to fail), and an optional tohost word
+//     for riscv-tests (tohost_addr_i, 0 = off)
+// Some fields of the shared uop/ROB structs are unused in this module.
+/* verilator lint_off UNUSEDSIGNAL */
 module riscv_quad_cluster
     import riscv_mclass_pkg::*;
 #(
-    parameter int unsigned NUM_CORES = 4
+    parameter int unsigned NUM_CORES = 4,
+    parameter logic [63:0] RAM_BASE  = 64'h8000_0000,
+    parameter logic [63:0] RAM_BYTES = 64'h0080_0000   // 8 MB
 )(
     input  logic                    clk,
     input  logic                    rst_n,
 
-    // Per-Core StripperOS Supervisor MMU Control
-    input  logic [NUM_CORES-1:0]    sfence_vma_i,
-    input  logic [15:0]             asid_i          [NUM_CORES],
-    input  logic [NUM_CORES-1:0]    vm_enable_i,
+    // Testbench memory preload (one doubleword per cycle)
+    input  logic                    load_en_i,
+    input  logic [63:0]             load_addr_i,
+    input  logic [63:0]             load_data_i,
+    input  logic [63:0]             tohost_addr_i,
 
-    // Per-Core PTW TLB Refill
-    input  logic [NUM_CORES-1:0]    ptw_fill_valid_i,
-    input  logic [15:0]             ptw_fill_asid_i [NUM_CORES],
-    input  logic [35:0]             ptw_fill_vpn_i  [NUM_CORES],
-    input  logic [43:0]             ptw_fill_ppn_i  [NUM_CORES],
-    input  logic [7:0]              ptw_fill_perms_i[NUM_CORES],
+    output logic                    exit_valid_o,
+    output logic                    exit_src_o,      // 0 finisher, 1 tohost
+    output logic [63:0]             exit_val_o,
+    output logic                    uart_tx_valid_o,
+    output logic [7:0]              uart_tx_data_o,
 
-    // Per-Core 10-Wide L1 I-Cache Fetch Bundles
-    input  logic [DECODE_WIDTH-1:0] fetch_valid_i   [NUM_CORES],
-    input  logic [XLEN-1:0]         fetch_pc_i      [NUM_CORES][DECODE_WIDTH],
-    input  logic [31:0]             fetch_inst_i    [NUM_CORES][DECODE_WIDTH],
-
-    // Shared 512-Bit Unified LPDDR5X / HBM3e System Memory Bus
-    output logic                    mem_axi_arvalid_o,
-    output logic [55:0]             mem_axi_araddr_o,
-    output logic [7:0]              mem_axi_arid_o,
-    input  logic                    mem_axi_arready_i,
-
-    input  logic                    mem_axi_rvalid_i,
-    input  logic [55:0]             mem_axi_raddr_i,
-    input  logic [7:0]              mem_axi_rid_i,
-    input  logic [511:0]            mem_axi_rdata_i,
-
-    // Cluster Status & Per-Core Commit Telemetry
+    // Per-core telemetry
     output logic [NUM_CORES-1:0]    core_stall_o,
     output logic [DECODE_WIDTH-1:0] commit_valid_o  [NUM_CORES],
-    output logic [2:0]              mmu_page_fault_o[NUM_CORES]
+    output logic [63:0]             minstret_o      [NUM_CORES]
 );
 
-    // MOESI Coherency Directory (256 tracked 64-byte lines)
-    typedef enum logic [2:0] {
-        MOESI_I = 3'd0, // Invalid
-        MOESI_S = 3'd1, // Shared
-        MOESI_E = 3'd2, // Exclusive
-        MOESI_O = 3'd3, // Owned (dirty shared, core-to-core intervention capable)
-        MOESI_M = 3'd4  // Modified
-    } moesi_state_e;
+    localparam int unsigned MEM_WORDS = 32'(RAM_BYTES / 8);
+    localparam int unsigned MB        = $clog2(MEM_WORDS);
+    localparam logic [63:0] CLINT     = 64'h0200_0000;
+    localparam logic [63:0] UART      = 64'h1000_0000;
+    localparam logic [63:0] FINISHER  = 64'h0010_0000;
+    localparam int unsigned CB        = (NUM_CORES > 1) ? $clog2(NUM_CORES) : 1;
 
-    typedef struct packed {
-        moesi_state_e        state;
-        logic [41:0]         tag;
-        logic [NUM_CORES-1:0]sharers;
-        logic [1:0]          owner;
-        logic [511:0]        snoop_data;
-    } moesi_dir_entry_t;
+    logic [63:0] mem [MEM_WORDS];
 
-    moesi_dir_entry_t dir;
+`ifndef SYNTHESIS
+    initial for (int i = 0; i < MEM_WORDS; i++) mem[i] = '0;
+`endif
 
-    // Per-tile AXI4 interconnect signals
-    logic [NUM_CORES-1:0] tile_arvalid;
-    logic [55:0]          tile_araddr  [NUM_CORES];
-    logic [7:0]           tile_arid    [NUM_CORES];
-    logic [NUM_CORES-1:0] tile_arready;
+    function automatic logic in_ram(input logic [63:0] a);
+        return a >= RAM_BASE && a < RAM_BASE + RAM_BYTES;
+    endfunction
 
-    logic [NUM_CORES-1:0] tile_rvalid;
-    logic [55:0]          tile_raddr   [NUM_CORES];
-    logic [511:0]         tile_rdata   [NUM_CORES];
-    logic [2:0]           tile_l1_hit  [NUM_CORES];
+    function automatic logic [MB-1:0] widx(input logic [63:0] a);
+        logic [63:0] off;
+        off = a - RAM_BASE;
+        return off[MB+2:3];
+    endfunction
 
-    // Instantiate 4 Coherent M-Class RISC-V SoC Tiles (40-wide aggregate decode/rename!)
+    // ---------------- tiles ----------------
+    logic [XLEN-1:0]      imem_addr  [NUM_CORES];
+    logic [31:0]          imem_rdata [NUM_CORES][DECODE_WIDTH];
+    logic [NUM_CORES-1:0] t_req, t_we, t_line, t_gnt;
+    logic [63:0]          t_addr  [NUM_CORES];
+    logic [63:0]          t_wdata [NUM_CORES];
+    logic [7:0]           t_wmask [NUM_CORES];
+    logic [63:0]          bus_rdata;
+    logic [511:0]         bus_rline;
+    logic                 snoop_valid;
+    logic [63:0]          snoop_addr, snoop_wdata;
+    logic [7:0]           snoop_wmask;
+    logic [NUM_CORES-1:0] msip;
+    logic [63:0]          mtimecmp [NUM_CORES];
+    logic [63:0]          mtime;
+
     genvar c;
     generate
-        for (c = 0; c < NUM_CORES; c++) begin : gen_smp_tile
+        for (c = 0; c < NUM_CORES; c++) begin : gen_tile
             riscv_soc_tile #(
-                .CORE_HART_ID(8'(c))
+                .CORE_HART_ID(8'(c)),
+                .RAM_BASE    (RAM_BASE),
+                .RAM_BYTES   (RAM_BYTES)
             ) u_tile (
-                .clk              (clk),
-                .rst_n            (rst_n),
-                .sfence_vma_i     (sfence_vma_i[c]),
-                .asid_i           (asid_i[c]),
-                .vm_enable_i      (vm_enable_i[c]),
-                .ptw_fill_valid_i (ptw_fill_valid_i[c]),
-                .ptw_fill_asid_i  (ptw_fill_asid_i[c]),
-                .ptw_fill_vpn_i   (ptw_fill_vpn_i[c]),
-                .ptw_fill_ppn_i   (ptw_fill_ppn_i[c]),
-                .ptw_fill_perms_i (ptw_fill_perms_i[c]),
-                .fetch_valid_i    (fetch_valid_i[c]),
-                .fetch_pc_i       (fetch_pc_i[c]),
-                .fetch_inst_i     (fetch_inst_i[c]),
-                .soc_axi_arvalid_o(tile_arvalid[c]),
-                .soc_axi_araddr_o (tile_araddr[c]),
-                .soc_axi_arid_o   (tile_arid[c]),
-                .soc_axi_arready_i(tile_arready[c]),
-                .soc_axi_rvalid_i (tile_rvalid[c]),
-                .soc_axi_raddr_i  (tile_raddr[c]),
-                .soc_axi_rdata_i  (tile_rdata[c]),
-                .core_stall_o     (core_stall_o[c]),
-                .commit_valid_o   (commit_valid_o[c]),
-                .mmu_page_fault_o (mmu_page_fault_o[c]),
-                .l1d_load_hit_o   (tile_l1_hit[c])
+                .clk           (clk),
+                .rst_n         (rst_n),
+                .imem_addr_o   (imem_addr[c]),
+                .imem_rdata_i  (imem_rdata[c]),
+                .bus_req_o     (t_req[c]),
+                .bus_we_o      (t_we[c]),
+                .bus_line_o    (t_line[c]),
+                .bus_addr_o    (t_addr[c]),
+                .bus_wdata_o   (t_wdata[c]),
+                .bus_wmask_o   (t_wmask[c]),
+                .bus_gnt_i     (t_gnt[c]),
+                .bus_rdata_i   (bus_rdata),
+                .bus_rline_i   (bus_rline),
+                .snoop_valid_i (snoop_valid),
+                .snoop_addr_i  (snoop_addr),
+                .snoop_wdata_i (snoop_wdata),
+                .snoop_wmask_i (snoop_wmask),
+                .irq_msip_i    (msip[c]),
+                .irq_mtip_i    (mtime >= mtimecmp[c]),
+                .irq_meip_i    (1'b0),
+                .core_stall_o  (core_stall_o[c]),
+                .commit_valid_o(commit_valid_o[c]),
+                .minstret_o    (minstret_o[c])
             );
         end
     endgenerate
 
-    // Round-robin crossbar arbiter + MOESI core-to-core intervention
-    logic [1:0] rr_ptr;
-    logic [1:0] grant_core;
-    logic       any_req;
+    // ---------------- instruction fetch ports ----------------
+    always_comb begin
+        for (int i = 0; i < NUM_CORES; i++)
+            for (int j = 0; j < DECODE_WIDTH; j++) begin
+                logic [63:0] a, d;
+                a = imem_addr[i] + 64'(4 * j);
+                d = in_ram(a) ? mem[widx(a)] : 64'd0;
+                imem_rdata[i][j] = a[2] ? d[63:32] : d[31:0];
+            end
+    end
+
+    // ---------------- bus arbitration ----------------
+    logic [CB-1:0] rr;
+    logic [CB-1:0] g;
+    logic          any;
 
     always_comb begin
-        any_req    = 1'b0;
-        grant_core = rr_ptr;
+        any = 1'b0;
+        g   = rr;
         for (int i = 0; i < NUM_CORES; i++) begin
-            logic [1:0] idx;
-            idx = rr_ptr + 2'(i);
-            if (tile_arvalid[idx] && !any_req) begin
-                any_req    = 1'b1;
-                grant_core = idx;
+            int unsigned k;
+            k = (int'(rr) + i) % NUM_CORES;
+            if (!any && t_req[k]) begin
+                any = 1'b1;
+                g   = CB'(k);
             end
         end
+        t_gnt = '0;
+        if (any) t_gnt[g] = 1'b1;
     end
 
-    wire [7:0]  g_dir_idx   = tile_araddr[grant_core][13:6];
-    wire [41:0] g_dir_tag   = tile_araddr[grant_core][55:14];
-    wire        moesi_hit   = any_req &&
-                              (dir[g_dir_idx].state != MOESI_I) &&
-                              (dir[g_dir_idx].tag == g_dir_tag);
+    wire [63:0] ga = t_addr[g];
 
-    assign mem_axi_arvalid_o = any_req && !moesi_hit;
-    assign mem_axi_araddr_o  = tile_araddr[grant_core];
-    assign mem_axi_arid_o    = {6'd0, grant_core};
+    function automatic logic [63:0] mmio_read(input logic [63:0] a);
+        logic [63:0] off;
+        logic [63:0] r;
+        r   = '0;
+        off = a - CLINT;
+        if (a >= CLINT && a < CLINT + 64'h1_0000) begin
+            if (off < 64'h4000) begin
+                for (int h = 0; h < NUM_CORES; h++)
+                    if (64'(h) / 64'd2 == (off >> 3)) r[(h % 2) * 32] = msip[h];
+            end else if (off == 64'hBFF8) begin
+                r = mtime;
+            end else if (off < 64'hBFF8) begin
+                for (int h = 0; h < NUM_CORES; h++)
+                    if (64'(h) == ((off - 64'h4000) >> 3)) r = mtimecmp[h];
+            end
+        end else if (a >= UART && a < UART + 64'h100 && a[7:3] == 5'd0) begin
+            r = 64'h60 << 40;  // LSR: transmitter empty
+        end
+        return r;
+    endfunction
 
     always_comb begin
-        tile_arready = '0;
-        if (any_req && (moesi_hit || mem_axi_arready_i)) begin
-            tile_arready[grant_core] = 1'b1;
+        bus_rdata = in_ram(ga) ? mem[widx(ga)] : mmio_read(ga);
+        for (int w = 0; w < 8; w++) begin
+            logic [63:0] la;
+            la = {ga[63:6], 6'd0} + 64'(8 * w);
+            bus_rline[w*64 +: 64] = in_ram(la) ? mem[widx(la)] : 64'd0;
         end
+        snoop_valid = any && t_we[g] && in_ram(ga);
+        snoop_addr  = ga;
+        snoop_wdata = t_wdata[g];
+        snoop_wmask = t_wmask[g];
     end
 
+    // ---------------- writes, devices, timer ----------------
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            rr_ptr <= 2'd0;
-            for (int c_i = 0; c_i < NUM_CORES; c_i++) begin
-                tile_rvalid[c_i] <= 1'b0;
-                tile_raddr[c_i]  <= '0;
-                tile_rdata[c_i]  <= '0;
-            end
-            for (int d = 0; d < 256; d++) dir[d] <= '0;
+            rr              <= '0;
+            mtime           <= '0;
+            msip            <= '0;
+            exit_valid_o    <= 1'b0;
+            exit_src_o      <= 1'b0;
+            exit_val_o      <= '0;
+            uart_tx_valid_o <= 1'b0;
+            uart_tx_data_o  <= '0;
+            for (int h = 0; h < NUM_CORES; h++) mtimecmp[h] <= '1;
         end else begin
-            for (int c_i = 0; c_i < NUM_CORES; c_i++) tile_rvalid[c_i] <= 1'b0;
+            mtime           <= mtime + 64'd1;
+            exit_valid_o    <= 1'b0;
+            uart_tx_valid_o <= 1'b0;
+            if (any) rr <= CB'((int'(g) + 1) % NUM_CORES);
 
-            if (any_req && (moesi_hit || mem_axi_arready_i)) begin
-                rr_ptr <= rr_ptr + 2'd1;
-            end
-
-            // 1-cycle MOESI direct core-to-core intervention on directory hit
-            if (moesi_hit) begin
-                tile_rvalid[grant_core]          <= 1'b1;
-                tile_raddr[grant_core]           <= tile_araddr[grant_core];
-                tile_rdata[grant_core]           <= dir[g_dir_idx].snoop_data;
-                dir[g_dir_idx].sharers[grant_core] <= 1'b1;
-                if (dir[g_dir_idx].state == MOESI_M) begin
-                    dir[g_dir_idx].state <= MOESI_O; // Transition Modified -> Owned
-                end else if (dir[g_dir_idx].state == MOESI_E) begin
-                    dir[g_dir_idx].state <= MOESI_S; // Transition Exclusive -> Shared
+            if (any && t_we[g]) begin
+                logic [63:0] wd, off;
+                logic [7:0]  wm;
+                wd  = t_wdata[g];
+                wm  = t_wmask[g];
+                off = ga - CLINT;
+                if (in_ram(ga)) begin
+                    if (tohost_addr_i != 64'd0 && ga == tohost_addr_i && wm[0] && wd[31:0] != 32'd0) begin
+                        exit_valid_o <= 1'b1;
+                        exit_src_o   <= 1'b1;
+                        exit_val_o   <= {32'd0, wd[31:0]};
+                    end
+                end else if (ga >= CLINT && ga < CLINT + 64'h1_0000) begin
+                    if (off < 64'h4000) begin
+                        for (int h = 0; h < NUM_CORES; h++)
+                            if (64'(h) / 64'd2 == (off >> 3) && wm[(h % 2) * 4]) msip[h] <= wd[(h % 2) * 32];
+                    end else if (off < 64'hBFF8) begin
+                        for (int h = 0; h < NUM_CORES; h++)
+                            if (64'(h) == ((off - 64'h4000) >> 3))
+                                for (int b = 0; b < 8; b++)
+                                    if (wm[b]) mtimecmp[h][b*8 +: 8] <= wd[b*8 +: 8];
+                    end
+                end else if (ga == UART && wm[0]) begin
+                    uart_tx_valid_o <= 1'b1;
+                    uart_tx_data_o  <= wd[7:0];
+                end else if (ga == FINISHER && wm[0]) begin
+                    if (wd[15:0] == 16'h5555 || wd[15:0] == 16'h3333) begin
+                        exit_valid_o <= 1'b1;
+                        exit_src_o   <= 1'b0;
+                        exit_val_o   <= (wd[15:0] == 16'h5555) ? 64'd0 : {48'd0, wd[31:16]};
+                    end
                 end
-            end else if (mem_axi_rvalid_i) begin
-                logic [1:0] dst;
-                logic [7:0] f_idx;
-                dst   = mem_axi_rid_i[1:0];
-                f_idx = mem_axi_raddr_i[13:6];
-
-                tile_rvalid[dst] <= 1'b1;
-                tile_raddr[dst]  <= mem_axi_raddr_i;
-                tile_rdata[dst]  <= mem_axi_rdata_i;
-
-                dir[f_idx].state        <= MOESI_E;
-                dir[f_idx].tag          <= mem_axi_raddr_i[55:14];
-                dir[f_idx].sharers      <= (4'b0001 << dst);
-                dir[f_idx].owner        <= dst;
-                dir[f_idx].snoop_data   <= mem_axi_rdata_i;
             end
+        end
+    end
+
+    // RAM writes (no reset: the image is preloaded before reset is released)
+    always_ff @(posedge clk) begin
+        if (load_en_i) begin
+            if (in_ram(load_addr_i)) mem[widx(load_addr_i)] <= load_data_i;
+        end else if (any && t_we[g] && in_ram(ga)) begin
+            for (int b = 0; b < 8; b++)
+                if (t_wmask[g][b]) mem[widx(ga)][b*8 +: 8] <= t_wdata[g][b*8 +: 8];
         end
     end
 
 endmodule : riscv_quad_cluster
+/* verilator lint_on UNUSEDSIGNAL */

@@ -1,0 +1,72 @@
+# BriansRISCV build and verification.
+#   make lint      Verilator lint, all warnings
+#   make build     cluster simulator with lockstep checking (obj_dir/Vriscv_quad_cluster)
+#   make random    random programs on all four harts, checked against the reference ISS
+#   make isa       official riscv-tests (rv64ui, rv64um, rv64mi)
+#   make sw        bare-metal C programs in sw/
+#   make test      all of the above
+#   make dtb fw    device tree and firmware objects
+
+RTL := rtl/pkg/riscv_mclass_pkg.sv \
+       rtl/frontend/tage_predictor.sv rtl/frontend/fetch_10wide.sv rtl/frontend/decode_10wide.sv \
+       rtl/backend/rename_10wide.sv rtl/backend/issue_queue.sv rtl/backend/phys_regfile.sv \
+       rtl/backend/exec_21pipe_engine.sv rtl/backend/rob_640.sv \
+       rtl/core/riscv_mclass_top.sv rtl/mem/l1d_cache.sv \
+       rtl/soc/riscv_soc_tile.sv rtl/soc/riscv_quad_cluster.sv
+
+VFLAGS  ?=
+JOBS    ?= 0
+SEED    ?= 1
+COUNT   ?= 20
+ITEMS   ?= 400
+RVGCC   ?= riscv64-unknown-elf-gcc
+RVFLAGS := -march=rv64im_zicsr_zifencei -mabi=lp64 -mcmodel=medany -static -nostdlib -nostartfiles
+RVTESTS_COMMIT := d11abcf43810c3f3abcb3e033d4b7de165cd07e7
+# optional features this core does not implement: debug triggers, PMP, misaligned access in hardware
+ISA_SKIP := rv64mi-p-breakpoint rv64mi-p-pmpaddr rv64ui-p-ma_data
+
+SIM := obj_dir/Vriscv_quad_cluster
+
+.PHONY: lint build random isa sw test dtb fw clean
+
+lint:
+	verilator --lint-only -Wall $(VFLAGS) --top-module riscv_quad_cluster $(RTL)
+
+$(SIM): $(RTL) tb/*.cpp tb/*.hpp
+	verilator -O2 --cc --exe --build -j $(JOBS) -Wno-fatal -Wno-lint -Wno-style +define+BRV_TRACE $(VFLAGS) \
+	  --top-module riscv_quad_cluster $(RTL) tb/tb_quad_cluster.cpp \
+	  -CFLAGS "-O1 -std=c++17 -I$(CURDIR)/tb"
+
+build: $(SIM)
+
+random: $(SIM)
+	$(SIM) +random=$(SEED) +count=$(COUNT) +items=$(ITEMS)
+
+build/riscv-tests:
+	git clone --recursive https://github.com/riscv-software-src/riscv-tests build/riscv-tests
+	cd build/riscv-tests && git checkout -q $(RVTESTS_COMMIT) && git submodule update -q --init --recursive
+
+isa: $(SIM) build/riscv-tests
+	mkdir -p build/isa
+	cd build/riscv-tests/isa && for s in rv64ui rv64um rv64mi; do for f in $$s/*.S; do \
+	  n=$$s-p-$$(basename $$f .S); case " $(ISA_SKIP) " in *" $$n "*) continue;; esac; \
+	  $(RVGCC) $(RVFLAGS) -fvisibility=hidden -I../env/p -Imacros/scalar -T../env/p/link.ld $$f -o $(CURDIR)/build/isa/$$n || exit 1; \
+	done; done
+	$(SIM) $$(for e in build/isa/*; do echo +elf=$$e; done) +maxcycles=500000
+
+sw: $(SIM)
+	mkdir -p build/sw
+	$(RVGCC) $(RVFLAGS) -O2 -ffreestanding -Wl,--no-warn-rwx-segments -T sw/link.ld sw/crt0.S sw/smp_demo.c -o build/sw/smp_demo.elf
+	$(SIM) +elf=build/sw/smp_demo.elf +maxcycles=20000000
+
+test: lint random isa sw
+
+dtb:
+	dtc -I dts -O dtb -o build/brians_riscv_quad.dtb dts/brians_riscv_quad.dts
+
+fw:
+	mkdir -p build
+	$(RVGCC) -march=rv64im_zicsr -mabi=lp64 -O2 -Wall -c firmware/opensbi_brians_platform.c -o build/opensbi_brians_platform.o
+
+clean:
+	rm -rf obj_dir build

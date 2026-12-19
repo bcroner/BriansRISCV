@@ -1,121 +1,153 @@
+// Rename / dispatch stage.
+//
+// Maps architectural registers onto the physical register file with a
+// speculative register alias table (RAT), allocating destinations from a
+// circular free list. Up to DECODE_WIDTH uops are renamed per cycle with
+// intra-bundle dependency forwarding. A bundle is accepted only as a whole,
+// when the ROB, the issue queue and the free list all have room.
+//
+// Recovery: an architectural RAT is updated at retirement. Because physical
+// registers are allocated and retired in program order, the free list keeps a
+// "committed head" pointer; a flush restores the speculative RAT from the
+// architectural RAT and rewinds the allocation head to the committed head,
+// returning every register allocated by squashed uops in one cycle.
 module rename_10wide
     import riscv_mclass_pkg::*;
 (
-    input  logic                    clk,
-    input  logic                    rst_n,
-    input  logic                    flush_i,
-    input  logic                    stall_i,
+    input  logic                     clk,
+    input  logic                     rst_n,
+    input  logic                     flush_i,
 
-    // 10-wide decoded uops from Frontend
-    input  decoded_uop_t            uops_i          [DECODE_WIDTH],
+    // Decoded bundle from the fetch buffer
+    input  decoded_uop_t             uops_i          [DECODE_WIDTH],
 
-    // 10-wide committed free-list reclaim from ROB
-    input  logic [DECODE_WIDTH-1:0] commit_valid_i,
-    input  logic [PHYS_REG_BITS-1:0]commit_old_prd_i[DECODE_WIDTH],
+    // Space downstream
+    input  logic [ROB_IDX_BITS:0]    rob_space_i,
+    input  logic [$clog2(IQ_ENTRIES+1)-1:0] iq_space_i,
 
-    // Renamed uops out to Issue Queue & 640-entry ROB
-    output logic [DECODE_WIDTH-1:0] ren_valid_o,
-    output decoded_uop_t            ren_uop_o       [DECODE_WIDTH],
-    output logic [PHYS_REG_BITS-1:0]ren_prs1_o      [DECODE_WIDTH],
-    output logic [PHYS_REG_BITS-1:0]ren_prs2_o      [DECODE_WIDTH],
-    output logic [PHYS_REG_BITS-1:0]ren_prd_o       [DECODE_WIDTH],
-    output logic [PHYS_REG_BITS-1:0]ren_old_prd_o   [DECODE_WIDTH],
-    output logic                    free_list_empty_o
+    // Retirement (oldest first)
+    input  logic [DECODE_WIDTH-1:0]  commit_valid_i,
+    input  logic [DECODE_WIDTH-1:0]  commit_has_rd_i,
+    input  logic [4:0]               commit_rd_i     [DECODE_WIDTH],
+    input  logic [PHYS_REG_BITS-1:0] commit_prd_i    [DECODE_WIDTH],
+    input  logic [PHYS_REG_BITS-1:0] commit_old_prd_i[DECODE_WIDTH],
+
+    // Dispatch
+    output logic                     accept_o,
+    output logic [DECODE_WIDTH-1:0]  disp_valid_o,
+    output logic [DECODE_WIDTH-1:0]  disp_iq_o,       // uop needs an issue-queue slot
+    output decoded_uop_t             disp_uop_o      [DECODE_WIDTH],
+    output logic [PHYS_REG_BITS-1:0] disp_prs1_o     [DECODE_WIDTH],
+    output logic [PHYS_REG_BITS-1:0] disp_prs2_o     [DECODE_WIDTH],
+    output logic [PHYS_REG_BITS-1:0] disp_prd_o      [DECODE_WIDTH],
+    output logic [PHYS_REG_BITS-1:0] disp_old_prd_o  [DECODE_WIDTH]
 );
 
-    // Speculative & Architectural Register Alias Tables (32 architectural -> 384 physical)
-    logic [PHYS_REG_BITS-1:0] spec_rat;
-    logic [PHYS_REG_BITS-1:0] arch_rat;
-
-    // Circular Free List FIFO for physical registers [32 .. 383]
     localparam int unsigned FREE_DEPTH = PHYS_INT_REGS - 32;
-    logic [PHYS_REG_BITS-1:0] free_fifo [FREE_DEPTH];
-    logic [8:0]               fl_head, fl_tail, fl_count;
+    localparam int unsigned FB         = $clog2(FREE_DEPTH + 1);
 
-    assign free_list_empty_o = (fl_count < 9'(DECODE_WIDTH));
+    logic [PHYS_REG_BITS-1:0] spec_rat [32];
+    logic [PHYS_REG_BITS-1:0] arch_rat [32];
+    logic [FREE_DEPTH-1:0][PHYS_REG_BITS-1:0] free_fifo;
 
-    // Combinational intra-bundle renaming with RAW/WAW forwarding across all 10 lanes
-    logic [PHYS_REG_BITS-1:0] lane_prs1    [DECODE_WIDTH];
-    logic [PHYS_REG_BITS-1:0] lane_prs2    [DECODE_WIDTH];
-    logic [PHYS_REG_BITS-1:0] lane_prd     [DECODE_WIDTH];
-    logic [PHYS_REG_BITS-1:0] lane_old_prd [DECODE_WIDTH];
-    logic [3:0]               alloc_cnt;
+    function automatic logic [FREE_DEPTH-1:0][PHYS_REG_BITS-1:0] free_init();
+        logic [FREE_DEPTH-1:0][PHYS_REG_BITS-1:0] r;
+        for (int f = 0; f < FREE_DEPTH; f++) r[f] = PHYS_REG_BITS'(f + 32);
+        return r;
+    endfunction
+    logic [FB-1:0]            fl_head, fl_chead, fl_tail, fl_count;
+
+    function automatic logic [FB-1:0] fl_add(input logic [FB-1:0] p, input int unsigned n);
+        int unsigned s;
+        s = int'(p) + n;
+        if (s >= FREE_DEPTH) s = s - FREE_DEPTH;
+        return FB'(s);
+    endfunction
+
+    function automatic logic needs_iq(input uop_class_e c);
+        return !(c inside {C_ECALL, C_EBREAK, C_MRET, C_FENCE, C_FENCEI, C_WFI, C_ILLEGAL});
+    endfunction
+
+    // ---------------- combinational rename ----------------
+    int unsigned n_valid, n_iq, n_alloc;
 
     always_comb begin
-        logic [PHYS_REG_BITS-1:0] temp_rat;
-        logic [3:0]               alloc_idx;
-
-        for (int r = 0; r < 32; r++) temp_rat[r] = spec_rat[r];
-        alloc_idx = 4'd0;
-
+        logic [PHYS_REG_BITS-1:0] t_rat [32];
+        for (int r = 0; r < 32; r++) t_rat[r] = spec_rat[r];
+        n_valid = 0;
+        n_iq    = 0;
+        n_alloc = 0;
         for (int i = 0; i < DECODE_WIDTH; i++) begin
-            lane_prs1[i]    = temp_rat[uops_i[i].arch_rs1[4:0]];
-            lane_prs2[i]    = temp_rat[uops_i[i].arch_rs2[4:0]];
-            lane_old_prd[i] = temp_rat[uops_i[i].arch_rd[4:0]];
-            lane_prd[i]     = '0;
-
-            if (uops_i[i].valid && uops_i[i].uses_rd && (uops_i[i].arch_rd[4:0] != 5'd0)) begin
-                logic [8:0] fifo_pos;
-                fifo_pos = (fl_head + 9'(alloc_idx)) % 9'(FREE_DEPTH);
-                lane_prd[i] = free_fifo[fifo_pos];
-                temp_rat[uops_i[i].arch_rd[4:0]] = lane_prd[i];
-                alloc_idx = alloc_idx + 4'd1;
+            disp_uop_o[i]     = uops_i[i];
+            disp_iq_o[i]      = uops_i[i].valid && needs_iq(uops_i[i].cls);
+            disp_prs1_o[i]    = uops_i[i].uses_rs1 ? t_rat[uops_i[i].rs1] : '0;
+            disp_prs2_o[i]    = uops_i[i].uses_rs2 ? t_rat[uops_i[i].rs2] : '0;
+            disp_old_prd_o[i] = t_rat[uops_i[i].rd];
+            disp_prd_o[i]     = '0;
+            if (uops_i[i].valid) begin
+                n_valid = n_valid + 1;
+                if (disp_iq_o[i]) n_iq = n_iq + 1;
+                if (uops_i[i].uses_rd) begin
+                    disp_prd_o[i]         = free_fifo[fl_add(fl_head, n_alloc)];
+                    t_rat[uops_i[i].rd]   = disp_prd_o[i];
+                    n_alloc               = n_alloc + 1;
+                end
             end
         end
-        alloc_cnt = alloc_idx;
+        accept_o = !flush_i &&
+                   (n_valid <= int'(rob_space_i)) &&
+                   (n_iq    <= int'(iq_space_i)) &&
+                   (n_alloc <= int'(fl_count));
+        for (int i = 0; i < DECODE_WIDTH; i++)
+            disp_valid_o[i] = accept_o && uops_i[i].valid;
     end
 
+    // ---------------- state ----------------
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             for (int r = 0; r < 32; r++) begin
                 spec_rat[r] <= PHYS_REG_BITS'(r);
                 arch_rat[r] <= PHYS_REG_BITS'(r);
             end
-            for (int f = 0; f < FREE_DEPTH; f++) begin
-                free_fifo[f] <= PHYS_REG_BITS'(f + 32);
-            end
-            fl_head  <= 9'd0;
-            fl_tail  <= 9'd0;
-            fl_count <= 9'(FREE_DEPTH);
-            ren_valid_o <= '0;
-        end else if (flush_i) begin
-            // Single-cycle rollback to committed architectural state
-            for (int r = 0; r < 32; r++) spec_rat[r] <= arch_rat[r];
-            ren_valid_o <= '0;
+            free_fifo <= free_init();
+            fl_head  <= '0;
+            fl_chead <= '0;
+            fl_tail  <= '0;
+            fl_count <= FB'(FREE_DEPTH);
         end else begin
-            logic [3:0] freed_cnt;
-            logic [8:0] next_tail;
-            freed_cnt = 4'd0;
-            next_tail = fl_tail;
+            logic [PHYS_REG_BITS-1:0] a_rat [32];
+            logic [FB-1:0]            tail, chead;
+            int unsigned              freed;
 
-            // Reclaim old physical destination registers at commit
+            for (int r = 0; r < 32; r++) a_rat[r] = arch_rat[r];
+            tail  = fl_tail;
+            chead = fl_chead;
+            freed = 0;
             for (int c = 0; c < DECODE_WIDTH; c++) begin
-                if (commit_valid_i[c] && (commit_old_prd_i[c] >= 9'd32)) begin
-                    free_fifo[next_tail] <= commit_old_prd_i[c];
-                    next_tail = (next_tail + 9'd1) % 9'(FREE_DEPTH);
-                    freed_cnt = freed_cnt + 4'd1;
+                if (commit_valid_i[c] && commit_has_rd_i[c]) begin
+                    a_rat[commit_rd_i[c]] = commit_prd_i[c];
+                    free_fifo[tail]      <= commit_old_prd_i[c];
+                    tail  = fl_add(tail, 1);
+                    chead = fl_add(chead, 1);
+                    freed = freed + 1;
                 end
             end
-            fl_tail <= next_tail;
+            for (int r = 0; r < 32; r++) arch_rat[r] <= a_rat[r];
+            fl_tail  <= tail;
+            fl_chead <= chead;
 
-            if (!stall_i && !free_list_empty_o) begin
-                for (int i = 0; i < DECODE_WIDTH; i++) begin
-                    ren_valid_o[i]   <= uops_i[i].valid;
-                    ren_uop_o[i]     <= uops_i[i];
-                    ren_prs1_o[i]    <= lane_prs1[i];
-                    ren_prs2_o[i]    <= lane_prs2[i];
-                    ren_prd_o[i]     <= lane_prd[i];
-                    ren_old_prd_o[i] <= lane_old_prd[i];
-
-                    if (uops_i[i].valid && uops_i[i].uses_rd && (uops_i[i].arch_rd[4:0] != 5'd0)) begin
-                        spec_rat[uops_i[i].arch_rd[4:0]] <= lane_prd[i];
-                    end
-                end
-                fl_head  <= (fl_head + 9'(alloc_cnt)) % 9'(FREE_DEPTH);
-                fl_count <= fl_count - 9'(alloc_cnt) + 9'(freed_cnt);
+            if (flush_i) begin
+                for (int r = 0; r < 32; r++) spec_rat[r] <= a_rat[r];
+                fl_head  <= chead;
+                fl_count <= FB'(FREE_DEPTH);
             end else begin
-                ren_valid_o <= '0;
-                fl_count    <= fl_count + 9'(freed_cnt);
+                if (accept_o) begin
+                    for (int i = 0; i < DECODE_WIDTH; i++)
+                        if (uops_i[i].valid && uops_i[i].uses_rd)
+                            spec_rat[uops_i[i].rd] <= disp_prd_o[i];
+                    fl_head <= fl_add(fl_head, accept_o ? n_alloc : 0);
+                end
+                fl_count <= FB'(int'(fl_count) - (accept_o ? n_alloc : 0) + freed);
             end
         end
     end

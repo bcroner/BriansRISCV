@@ -1,6 +1,7 @@
 #include <stdint.h>
 
-/* OpenSBI Platform Descriptor for BriansRISCV Quad-Core M-Class SoC */
+/* Platform hooks for the BriansRISCV quad-core SoC (UART, CLINT timer, reset).
+ * Standalone: this is not yet linked into OpenSBI, which also needs S-mode. */
 #define BRIANS_RISCV_HART_COUNT     4
 #define BRIANS_RISCV_STACK_SIZE     8192
 #define BRIANS_RISCV_UART_ADDR      0x10000000UL
@@ -20,9 +21,9 @@ static void brians_uart_putc(char ch) {
 
 static int brians_early_init(int cold_boot) {
     if (cold_boot) {
-        /* Enable 115200 8N1 UART & flush Sv48 TLBs before jumping to StripperOS S-Mode */
+        /* 8N1 line control. The core is machine-mode only (no MMU), so there
+           is no TLB to flush; SFENCE.VMA would raise an illegal-instruction trap. */
         uart_base[3] = 0x03;
-        asm volatile("sfence.vma zero, zero" ::: "memory");
     }
     return 0;
 }
