@@ -148,6 +148,10 @@ module exec_21pipe_engine
                     alu_wb_o[p].result = a + u.imm;
                     alu_wb_o[p].data   = b;
                 end
+                C_AMO: begin
+                    alu_wb_o[p].result = a;
+                    alu_wb_o[p].data   = b;
+                end
                 C_CSR: begin
                     alu_wb_o[p].data = u.funct3[2] ? u.imm : a;
                 end

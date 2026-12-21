@@ -17,6 +17,8 @@ module riscv_soc_tile
     output logic                    bus_req_o,
     output logic                    bus_we_o,
     output logic                    bus_line_o,
+    output logic                    bus_amo_o,
+    output logic [4:0]              bus_amo_f5_o,
     output logic [63:0]             bus_addr_o,
     output logic [63:0]             bus_wdata_o,
     output logic [7:0]              bus_wmask_o,
@@ -38,7 +40,8 @@ module riscv_soc_tile
     output logic [63:0]             minstret_o
 );
 
-    logic            dreq, dwe, dready;
+    logic            dreq, dwe, dready, damo;
+    logic [4:0]      damo_f5;
     logic [XLEN-1:0] daddr, dwdata, drdata;
     logic [1:0]      dsize;
     logic            branch_flush;
@@ -55,6 +58,8 @@ module riscv_soc_tile
         .daddr_o       (daddr),
         .dsize_o       (dsize),
         .dwdata_o      (dwdata),
+        .damo_o        (damo),
+        .damo_f5_o     (damo_f5),
         .dready_i      (dready),
         .drdata_i      (drdata),
         .irq_msip_i    (irq_msip_i),
@@ -75,11 +80,15 @@ module riscv_soc_tile
         .addr_i       (daddr),
         .size_i       (dsize),
         .wdata_i      (dwdata),
+        .amo_i        (damo),
+        .amo_f5_i     (damo_f5),
         .ready_o      (dready),
         .rdata_o      (drdata),
         .bus_req_o    (bus_req_o),
         .bus_we_o     (bus_we_o),
         .bus_line_o   (bus_line_o),
+        .bus_amo_o    (bus_amo_o),
+        .bus_amo_f5_o (bus_amo_f5_o),
         .bus_addr_o   (bus_addr_o),
         .bus_wdata_o  (bus_wdata_o),
         .bus_wmask_o  (bus_wmask_o),

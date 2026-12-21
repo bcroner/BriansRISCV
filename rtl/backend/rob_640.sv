@@ -56,6 +56,8 @@ module rob_640
     output logic [XLEN-1:0]          daddr_o,
     output logic [1:0]               dsize_o,
     output logic [XLEN-1:0]          dwdata_o,
+    output logic                     damo_o,         // atomic: LR, SC or AMO (funct5 in damo_f5_o)
+    output logic [4:0]               damo_f5_o,
     input  logic                     dready_i,
     input  logic [XLEN-1:0]          drdata_i,       // aligned doubleword
 
@@ -106,7 +108,7 @@ module rob_640
     logic [63:0] csr_mie, csr_mtvec, csr_mscratch, csr_mepc, csr_mcause, csr_mtval;
     logic [63:0] csr_mcycle, csr_minstret;
 
-    localparam logic [63:0] MISA = (64'd2 << 62) | (64'd1 << 8) | (64'd1 << 12);  // RV64IM
+    localparam logic [63:0] MISA = (64'd2 << 62) | (64'd1 << 0) | (64'd1 << 8) | (64'd1 << 12);  // RV64IMA
 
     function automatic logic [ROB_IDX_BITS-1:0] rob_add(input logic [ROB_IDX_BITS-1:0] p, input int unsigned n);
         int unsigned s;
@@ -182,8 +184,10 @@ module rob_640
                    (hd.funct3[1:0] == 2'd2 && hd.result[1:0] != 2'd0) ||
                    (hd.funct3[1:0] == 2'd3 && hd.result[2:0] != 3'd0);
         dreq_o   = (count != '0) && !irq_take && hd.done && !hd.exc &&
-                   (hd.cls inside {C_LOAD, C_STORE}) && !hd_mis;
+                   (hd.cls inside {C_LOAD, C_STORE, C_AMO}) && !hd_mis;
         dwe_o    = (hd.cls == C_STORE);
+        damo_o   = (hd.cls == C_AMO);
+        damo_f5_o = hd.inst[31:27];
         daddr_o  = hd.result;
         dsize_o  = hd.funct3[1:0];
         dwdata_o = hd.sdata;
@@ -243,10 +247,11 @@ module rob_640
                     stop = 1'b1;
                 end else begin
                     case (e.cls)
-                        C_LOAD, C_STORE: begin
+                        C_LOAD, C_STORE, C_AMO: begin
                             if (hd_mis) begin
                                 trap       = 1'b1;
-                                trap_cause = (e.cls == C_LOAD) ? 64'd4 : 64'd6;
+                                trap_cause = (e.cls == C_LOAD || (e.cls == C_AMO && e.inst[31:27] == AMO_LR))
+                                             ? 64'd4 : 64'd6;
                                 trap_epc   = e.pc;
                                 trap_tval  = e.result;
                             end else begin
@@ -263,7 +268,7 @@ module rob_640
                                         default: load_val = raw;
                                     endcase
                                     cm_valid_o[i] = 1'b1;
-                                    if (e.cls == C_LOAD && e.has_rd) begin
+                                    if (e.cls != C_STORE && e.has_rd) begin
                                         cm_wb_valid_o = 1'b1;
                                         cm_wb_prd_o   = e.prd;
                                         cm_wb_data_o  = load_val;
@@ -473,8 +478,8 @@ module rob_640
                         brv_commit(int'(hart_id_i), e.pc + 64'd4, e.inst2, 1, int'(e.rd), cm_value[i], 0, 0);
                     end else begin
                         brv_commit(int'(hart_id_i), e.pc, e.inst, e.has_rd ? 1 : 0, int'(e.rd), cm_value[i],
-                                   (e.cls inside {C_LOAD, C_STORE}) ? e.result : 64'd0,
-                                   (e.cls == C_STORE) ? e.sdata : 64'd0);
+                                   (e.cls inside {C_LOAD, C_STORE, C_AMO}) ? e.result : 64'd0,
+                                   (e.cls inside {C_STORE, C_AMO}) ? e.sdata : 64'd0);
                     end
                 end
             end

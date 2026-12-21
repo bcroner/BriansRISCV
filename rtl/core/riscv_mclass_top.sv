@@ -20,6 +20,8 @@ module riscv_mclass_top
     output logic [XLEN-1:0]         daddr_o,
     output logic [1:0]              dsize_o,
     output logic [XLEN-1:0]         dwdata_o,
+    output logic                    damo_o,
+    output logic [4:0]              damo_f5_o,
     input  logic                    dready_i,
     input  logic [XLEN-1:0]         drdata_i,
 
@@ -286,6 +288,8 @@ module riscv_mclass_top
         .daddr_o       (daddr_o),
         .dsize_o       (dsize_o),
         .dwdata_o      (dwdata_o),
+        .damo_o        (damo_o),
+        .damo_f5_o     (damo_f5_o),
         .dready_i      (dready_i),
         .drdata_i      (drdata_i),
         .irq_msip_i    (irq_msip_i),

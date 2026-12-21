@@ -147,6 +147,15 @@ public:
             else if (c == 1) P.emit(U(uint32_t(rng()) & 0xFFFFF, rd, 0x37));
             else if (c == 2) P.emit(U(uint32_t(rng()) & 0xFFFFF, rd, 0x17));
             else { P.emit(U(uint32_t(rng()) & 0xFFFFF, rd, 0x37)); P.emit(I(int32_t(r(4096)) - 2048, rd, 0, rd, 0x13)); }
+        } else if (k < 59) {                            // atomics on shared or private memory
+            static const unsigned f5s[] = {0, 1, 2, 3, 4, 8, 12, 16, 20, 24, 28};
+            unsigned f5 = f5s[r(11)], f3 = p(50) ? 2 : 3;
+            unsigned n = f3 == 2 ? 4 : 8;
+            int32_t off = int32_t(r(64 / n)) * int32_t(n);     // a few lines, so harts collide
+            if (p(4)) off += 2;                                // misaligned -> trap
+            P.emit(I(off, p(60) ? 29 : 30, 0, 27, 0x13));    // addi x27, base, off
+            unsigned rs2 = f5 == 2 ? 0 : src();
+            P.emit(R((f5 << 2) | unsigned(r(4)), rs2, 27, f3, rd, 0x2F));
         } else if (k < 66) {                            // loads
             static const unsigned f3s[] = {0,1,2,3,4,5,6};
             unsigned f3 = f3s[r(7)];

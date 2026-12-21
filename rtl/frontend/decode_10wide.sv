@@ -1,4 +1,4 @@
-// Parallel RV64IM + Zicsr + Zifencei decoder with LUI+ADDI macro-op fusion.
+// Parallel RV64IMA + Zicsr + Zifencei decoder with LUI+ADDI macro-op fusion.
 // Purely combinational: the rename stage decodes the fetch buffer in the
 // same cycle it renames it.
 module decode_10wide
@@ -125,6 +125,16 @@ module decode_10wide
                 end else begin
                     ill = 1'b1;
                 end
+            end
+            7'b0101111: begin  // AMO: LR, SC, AMOSWAP/ADD/XOR/AND/OR/MIN/MAX/MINU/MAXU
+                u.cls      = C_AMO;
+                u.uses_rd  = 1'b1;
+                u.uses_rs1 = 1'b1;
+                u.uses_rs2 = (inst[31:27] != AMO_LR);
+                ill        = !(f3 inside {3'b010, 3'b011}) ||
+                             !(inst[31:27] inside {5'b00000, 5'b00001, 5'b00010, 5'b00011, 5'b00100,
+                                                   5'b01000, 5'b01100, 5'b10000, 5'b10100, 5'b11000, 5'b11100}) ||
+                             (inst[31:27] == AMO_LR && inst[24:20] != 5'd0);
             end
             7'b0001011: begin  // custom-0: IGDC bit-block swap, R-type
                 u.uses_rd  = 1'b1;

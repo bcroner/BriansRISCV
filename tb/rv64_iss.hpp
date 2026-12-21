@@ -1,6 +1,6 @@
 // Reference instruction-set simulator for the BriansRISCV verification harness.
 //
-// Implements exactly the architecture the RTL claims: RV64IM + Zicsr +
+// Implements exactly the architecture the RTL claims: RV64IMA + Zicsr +
 // Zifencei, machine mode only, the custom-0 IGDC bit-block swap, precise
 // traps, MRET, and the same CSR set (unimplemented CSRs trap as illegal).
 // The harness steps one Hart per retired instruction reported by the RTL and
@@ -36,6 +36,7 @@ struct Outcome {
     uint64_t rd_val = 0;
     bool nondet = false;          // value comes from outside the model (MMIO, mcycle, mip)
     bool is_load = false, is_store = false;
+    bool amo = false, sc = false;     // AMO read-modify-write; SC (result taken from the RTL)
     uint64_t maddr = 0, mdata = 0;
     unsigned msize = 0;
     uint64_t npc = 0;
@@ -72,7 +73,7 @@ struct Hart {
     uint64_t mie = 0, mtvec = 0, mscratch = 0, mepc = 0, mcause = 0, mtval = 0, minstret = 0;
     uint64_t mcycle_shadow = 0;  // last value seen from the RTL
 
-    static constexpr uint64_t MISA = (2ULL << 62) | (1ULL << 8) | (1ULL << 12);
+    static constexpr uint64_t MISA = (2ULL << 62) | (1ULL << 0) | (1ULL << 8) | (1ULL << 12);
 
     uint32_t fetch() const { return mem->in_ram(pc, 4) ? uint32_t(mem->read(pc, 4)) : 0; }
 
@@ -272,6 +273,36 @@ struct Hart {
                 } else if (f7 == 0x20 && f3 == 0) wr(w32(ua - ub));
                 else if (f7 == 0x20 && f3 == 5) wr(w32(uint32_t(sa >> (ub & 31))));
                 else return ill();
+                break;
+            }
+            case 0x2F: {   // A extension
+                unsigned f5 = in >> 27;
+                if (f3 != 2 && f3 != 3) return ill();
+                static const bool ok[32] = {1,1,1,1,1,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0};
+                if (!ok[f5] || (f5 == 2 && rs2 != 0)) return ill();
+                unsigned n = f3 == 2 ? 4 : 8;
+                if (a & (n - 1)) { o.trap = true; o.cause = f5 == 2 ? 4 : 6; o.tval = a; return o; }
+                o.maddr = a; o.msize = n;
+                uint64_t m = n == 8 ? ~0ULL : 0xFFFFFFFFULL;
+                auto ext = [&](uint64_t v) { return n == 8 ? v : uint64_t(sx(v, 32)); };
+                if (!mem->in_ram(a, n)) { o.nondet = true; o.is_load = true; wr(0); break; }
+                uint64_t old = ext(mem->read(a, n));
+                if (f5 == 2) { o.is_load = true; wr(old); break; }                 // LR
+                if (f5 == 3) { o.is_store = true; o.sc = true; o.nondet = true; o.mdata = b & m; wr(0); break; }
+                uint64_t bb = ext(b), nv;
+                switch (f5) {
+                    case 1:  nv = bb; break;
+                    case 0:  nv = old + bb; break;
+                    case 4:  nv = old ^ bb; break;
+                    case 12: nv = old & bb; break;
+                    case 8:  nv = old | bb; break;
+                    case 16: nv = int64_t(old) < int64_t(bb) ? old : bb; break;
+                    case 20: nv = int64_t(old) < int64_t(bb) ? bb : old; break;
+                    case 24: nv = old < bb ? old : bb; break;
+                    default: nv = old < bb ? bb : old; break;
+                }
+                o.is_store = true; o.amo = true; o.mdata = nv & m;
+                wr(old);
                 break;
             }
             case 0x0B:

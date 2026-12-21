@@ -94,14 +94,21 @@ public:
                      h, pc, maddr, o.maddr);
             return fail(buf);
         }
+        if (o.sc && rd_val > 1) {
+            snprintf(buf, sizeof buf, "hart %d pc %016" PRIx64 ": SC returned %016" PRIx64 ", must be 0 or 1", h, pc, rd_val);
+            return fail(buf);
+        }
         if (o.is_store) {
             uint64_t m = o.msize == 8 ? ~0ULL : ((1ULL << (8 * o.msize)) - 1);
-            if ((mdata & m) != o.mdata) {
+            // the RTL reports rs2 for an AMO; the reference holds the value to write
+            uint64_t want = o.amo ? (H.x[(inst >> 20) & 31] & m) : o.mdata;
+            if ((mdata & m) != want) {
                 snprintf(buf, sizeof buf, "hart %d pc %016" PRIx64 ": store data %016" PRIx64 ", reference %016" PRIx64,
-                         h, pc, mdata & m, o.mdata);
+                         h, pc, mdata & m, want);
                 return fail(buf);
             }
-            if (mem.in_ram(o.maddr, o.msize)) pending.push_back({o.maddr, o.msize, o.mdata});
+            if (mem.in_ram(o.maddr, o.msize) && !(o.sc && rd_val != 0))
+                pending.push_back({o.maddr, o.msize, o.mdata});
         }
         H.retire(o, o.nondet, rd_val);
         ++res.retired;
