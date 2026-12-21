@@ -3,7 +3,7 @@
 
     python3 dts/make_dts.py --harts 4 --ram-mb 64 > build/brians_riscv.dts
 
-Describes what the RTL implements: RV64IMAC harts with Sv39, the SiFive-style
+Describes what the RTL implements: RV64IMAFDC harts with Sv39, the SiFive-style
 CLINT and PLIC, a 16550 UART on PLIC source 1, and RAM at 0x8000_0000.
 OpenSBI's generic platform and Linux find every device from this tree.
 """
@@ -17,7 +17,7 @@ ap.add_argument("--timebase", type=int, default=10_000_000,
 ap.add_argument("--bootargs", default="console=ttyS0 earlycon=sbi")
 a = ap.parse_args()
 
-ISA_EXT = ["i", "m", "a", "c", "zicsr", "zifencei", "zicntr"]
+ISA_EXT = ["i", "m", "a", "f", "d", "c", "zicsr", "zifencei", "zicntr"]
 
 cpus = []
 for h in range(a.harts):
@@ -27,7 +27,7 @@ for h in range(a.harts):
             reg = <{h}>;
             status = "okay";
             compatible = "bcroner,brians-mclass", "riscv";
-            riscv,isa = "rv64imac_zicsr_zifencei_zicntr";
+            riscv,isa = "rv64imafdc_zicsr_zifencei_zicntr";
             riscv,isa-base = "rv64i";
             riscv,isa-extensions = {exts};
             mmu-type = "riscv,sv39";
