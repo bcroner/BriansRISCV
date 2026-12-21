@@ -2,7 +2,7 @@
 //
 // Each hart gets its own code region with a random body of ALU, multiply /
 // divide, load / store (private and shared data), CSR, branch, jump, call /
-// return, counted-loop, trap-raising (ecall, ebreak, illegal, misaligned)
+// return, counted-loop, trap-raising (ecall, ebreak, illegal, misaligned data)
 // and interrupt-raising (timer, cross-hart software interrupt) sequences.
 // A trap handler skips the faulting instruction and silences interrupts.
 // When every hart is done, hart 0 writes the test finisher.
@@ -108,7 +108,56 @@ public:
     }
 
     // One straight-line instruction (no control flow); never writes `avoid`.
+    // One random F/D instruction (or an FP CSR access / FS toggle).
+    void fp_simple(Program& P, unsigned avoid) {
+        auto fr = [&]() { return unsigned(r(32)); };
+        auto rm = [&]() { return p(6) ? unsigned(5 + r(2)) : p(30) ? 7u : unsigned(r(5)); };   // 5,6 illegal
+        unsigned d = unsigned(r(2)), rd = fr();
+        unsigned x;
+        do x = reg(); while (x == avoid);
+        unsigned k = unsigned(r(100));
+        auto OPFP = [&](unsigned f5, unsigned rs2, unsigned f3, unsigned rdd, unsigned rs1) {
+            return R((f5 << 2) | d, rs2, rs1, f3, rdd, 0x53); };
+        if (k < 30) {                                    // two-operand arithmetic
+            static const unsigned f5s[] = {0, 1, 2, 3, 4, 4, 4, 5, 5};
+            static const unsigned f3x[] = {9, 9, 9, 9, 0, 1, 2, 0, 1};    // 9: a rounding mode
+            unsigned i = unsigned(r(9));
+            P.emit(OPFP(f5s[i], fr(), f3x[i] == 9 ? rm() : f3x[i], rd, fr()));
+        } else if (k < 40) {                             // FMA
+            static const unsigned opc[] = {0x43, 0x47, 0x4B, 0x4F};
+            P.emit((fr() << 27) | (d << 25) | (fr() << 20) | (fr() << 15) | (rm() << 12) | (rd << 7) | opc[r(4)]);
+        } else if (k < 45) {                             // sqrt, fcvt between formats
+            if (p(50)) P.emit(OPFP(11, 0, rm(), rd, fr()));
+            else       P.emit(OPFP(8, d ? 0 : 1, rm(), rd, fr()));
+        } else if (k < 55) {                             // compares, classify, moves to integer
+            unsigned c = unsigned(r(4));
+            if (c == 0) P.emit(OPFP(20, fr(), unsigned(r(3)), x, fr()));
+            else if (c == 1) P.emit(OPFP(28, 0, 1, x, fr()));
+            else if (c == 2) P.emit(OPFP(28, 0, 0, x, fr()));
+            else P.emit(OPFP(24, unsigned(r(4)), rm(), x, fr()));
+        } else if (k < 70) {                             // from integer
+            if (p(50)) P.emit(OPFP(26, unsigned(r(4)), rm(), rd, src()));
+            else       P.emit(OPFP(30, 0, 0, rd, src()));
+        } else if (k < 85) {                             // FP loads and stores
+            unsigned n = d ? 8 : 4;
+            int32_t off = int32_t(r(2040 / n)) * int32_t(n);
+            if (p(4)) off += 2;
+            unsigned base = p(70) ? 30 : 29;
+            if (p(50)) P.emit(I(off, base, d ? 3 : 2, rd, 0x07));
+            else       P.emit(S(off, rd, base, d ? 3 : 2, 0x27));
+        } else if (k < 95) {                             // fflags, frm, fcsr
+            unsigned c = 1 + unsigned(r(3)), f3 = 1 + unsigned(r(3)) + (p(40) ? 4 : 0);
+            unsigned sr = (f3 & 4) ? unsigned(r(32)) : src();
+            P.emit(CSR(c, sr, f3, x));
+        } else {                                         // mstatus.FS: mostly on, sometimes off
+            P.li(27, 3ULL << 13);
+            P.emit(CSR(0x300, 27, p(25) ? 3 : 2, 0));    // csrc / csrs
+            if (p(50)) { P.li(27, 1ULL << 13); P.emit(CSR(0x300, 27, 2, 0)); }
+        }
+    }
+
     void simple(Program& P, unsigned hart, unsigned avoid = 0) {
+        if (p(18)) { fp_simple(P, avoid); return; }
         unsigned rd;
         do rd = reg(); while (rd == avoid);
         unsigned k = unsigned(r(100));
@@ -147,6 +196,15 @@ public:
             else if (c == 1) P.emit(U(uint32_t(rng()) & 0xFFFFF, rd, 0x37));
             else if (c == 2) P.emit(U(uint32_t(rng()) & 0xFFFFF, rd, 0x17));
             else { P.emit(U(uint32_t(rng()) & 0xFFFFF, rd, 0x37)); P.emit(I(int32_t(r(4096)) - 2048, rd, 0, rd, 0x13)); }
+        } else if (k < 59) {                            // atomics on shared or private memory
+            static const unsigned f5s[] = {0, 1, 2, 3, 4, 8, 12, 16, 20, 24, 28};
+            unsigned f5 = f5s[r(11)], f3 = p(50) ? 2 : 3;
+            unsigned n = f3 == 2 ? 4 : 8;
+            int32_t off = int32_t(r(64 / n)) * int32_t(n);     // a few lines, so harts collide
+            if (p(4)) off += 2;                                // misaligned -> trap
+            P.emit(I(off, p(60) ? 29 : 30, 0, 27, 0x13));    // addi x27, base, off
+            unsigned rs2 = f5 == 2 ? 0 : src();
+            P.emit(R((f5 << 2) | unsigned(r(4)), rs2, 27, f3, rd, 0x2F));
         } else if (k < 66) {                            // loads
             static const unsigned f3s[] = {0,1,2,3,4,5,6};
             unsigned f3 = f3s[r(7)];
@@ -215,11 +273,12 @@ public:
             size_t at = P.emit(J(0, rds[r(4)]));
             block(P, hart, 1 + unsigned(r(4)));
             P.patch_jal(at, P.code.size());
-        } else if (k < 88) {                            // AUIPC + JALR over a block (sometimes misaligned)
+        } else if (k < 88) {                            // AUIPC + JALR over a block (sometimes with bit 0 set)
             unsigned n = 1 + unsigned(r(4));
             int32_t off = int32_t(8 + 4 * n);
-            if (p(10)) off += 2;                        // instruction-address-misaligned trap
-            else if (p(10)) off += 1;                   // bit 0 is ignored
+            // No misaligned variant: with the C extension any 2-byte aligned target is legal
+            // and jalr clears bit 0, so instruction-address-misaligned cannot occur.
+            if (p(10)) off += 1;                        // bit 0 is ignored
             static const unsigned rds[] = {0, 1, 5, 9};
             P.emit(U(0, 27, 0x17));
             P.emit(I(off, 27, 0, rds[r(4)], 0x67));
@@ -272,6 +331,12 @@ public:
             P.emit(CSR(0x305, 31, 1, 0));               // csrw mtvec, x31
             P.li(30, PRIV + 0x10000ULL * h);
             P.li(29, SHARED);
+            P.li(27, 1ULL << 13);
+            P.emit(CSR(0x300, 27, 2, 0));               // mstatus.FS = Initial
+            for (unsigned fx = 0; fx < 32; ++fx) {      // random FP registers, boxed or not
+                P.li(27, p(40) ? (0xFFFFFFFF00000000ULL | uint32_t(rng())) : value());
+                P.emit(R(0x79, 0, 27, 0, fx, 0x53));    // fmv.d.x
+            }
             for (unsigned x = 1; x <= POOL_MAX; ++x) P.li(x, value());
             if (p(50)) P.emit(CSR(0x300, 8, 6, 0));     // csrsi mstatus, MIE
             if (p(50)) { P.li(27, 0x888); P.emit(CSR(0x304, 27, 2, 0)); }
@@ -279,6 +344,8 @@ public:
             for (unsigned i = 0; i < items; ++i) item(P, h, true);
 
             P.emit(CSR(0x300, 8, 7, 0));                // csrci mstatus, MIE
+            P.li(27, 1ULL << 17);
+            P.emit(CSR(0x300, 27, 3, 0));               // csrc mstatus, MPRV (random code may set it)
             P.li(27, SYNC + 8 * h);
             P.emit(I(1, 0, 0, 26, 0x13));
             P.emit(S(0, 26, 27, 3, 0x23));              // sd 1, flag
@@ -305,6 +372,7 @@ public:
             P.emit(CSR(0x341, 31, 1, 0));
             P.emit(0x30200073);
             P.patch_branch(to_irq, P.code.size());
+            P.emit(CSR(0x344, 0, 1, 0));                // csrw mip, x0 (software-pending SSIP/STIP/SEIP)
             P.emit(I(1, 31, 1, 31, 0x13));              // slli x31, x31, 1
             P.emit(I(1, 31, 5, 31, 0x13));              // srli x31, x31, 1
             P.emit(I(7, 0, 0, 28, 0x13));               // li x28, 7

@@ -2,9 +2,16 @@
 //
 //   * NUM_CORES tiles (core + L1D), each with hart id = its index
 //   * a round-robin bus: one memory transaction per cycle (line refill, word
-//     read or byte-masked write); every RAM store is broadcast to all L1Ds
+//     read, byte-masked write or atomic read-modify-write); every RAM store is
+//     broadcast to all L1Ds
+//   * atomics (A extension) are performed by the bus in the cycle they are
+//     granted, so they are indivisible; each hart has one LR reservation on a
+//     64-byte line, cleared by any other hart's write to that line
 //   * RAM at RAM_BASE (behavioral model, preloaded through load_*_i)
-//   * CLINT at 0x0200_0000 (msip, mtimecmp, mtime), 16550-style UART transmit
+//   * PLIC at 0x0C00_0000 (two contexts per hart; source 1 is the UART)
+//   * 16550 UART at 0x1000_0000 (uart16550; transmit is instant, one byte of
+//     receive buffer fed by the testbench)
+//   * CLINT at 0x0200_0000 (msip, mtimecmp, mtime), the 16550 UART's transmit
 //     register at 0x1000_0000, a test finisher at 0x0010_0000 (write 0x5555
 //     to pass, (code << 16) | 0x3333 to fail), and an optional tohost word
 //     for riscv-tests (tohost_addr_i, 0 = off)
@@ -13,9 +20,17 @@
 module riscv_quad_cluster
     import riscv_mclass_pkg::*;
 #(
+`ifdef BRV_NUM_CORES
+    parameter int unsigned NUM_CORES = `BRV_NUM_CORES,
+`else
     parameter int unsigned NUM_CORES = 4,
+`endif
     parameter logic [63:0] RAM_BASE  = 64'h8000_0000,
+`ifdef BRV_RAM_MB
+    parameter logic [63:0] RAM_BYTES = 64'(`BRV_RAM_MB) << 20
+`else
     parameter logic [63:0] RAM_BYTES = 64'h0080_0000   // 8 MB
+`endif
 )(
     input  logic                    clk,
     input  logic                    rst_n,
@@ -31,6 +46,9 @@ module riscv_quad_cluster
     output logic [63:0]             exit_val_o,
     output logic                    uart_tx_valid_o,
     output logic [7:0]              uart_tx_data_o,
+    input  logic                    uart_rx_valid_i,
+    input  logic [7:0]              uart_rx_data_i,
+    output logic                    uart_rx_ready_o,
 
     // Per-core telemetry
     output logic [NUM_CORES-1:0]    core_stall_o,
@@ -42,6 +60,7 @@ module riscv_quad_cluster
     localparam int unsigned MB        = $clog2(MEM_WORDS);
     localparam logic [63:0] CLINT     = 64'h0200_0000;
     localparam logic [63:0] UART      = 64'h1000_0000;
+    localparam logic [63:0] PLIC      = 64'h0C00_0000;
     localparam logic [63:0] FINISHER  = 64'h0010_0000;
     localparam int unsigned CB        = (NUM_CORES > 1) ? $clog2(NUM_CORES) : 1;
 
@@ -63,8 +82,13 @@ module riscv_quad_cluster
 
     // ---------------- tiles ----------------
     logic [XLEN-1:0]      imem_addr  [NUM_CORES];
-    logic [31:0]          imem_rdata [NUM_CORES][DECODE_WIDTH];
-    logic [NUM_CORES-1:0] t_req, t_we, t_line, t_gnt;
+    logic [31:0]          imem_rdata [NUM_CORES][DECODE_WIDTH+1];
+    logic [XLEN-1:0]      imem2_addr  [NUM_CORES];
+    logic [31:0]          imem2_rdata [NUM_CORES];
+    logic [NUM_CORES-1:0] t_req, t_we, t_line, t_gnt, t_amo;
+    logic [4:0]           t_amo_f5 [NUM_CORES];
+    logic [NUM_CORES-1:0] resv_valid;
+    logic [57:0]          resv_line [NUM_CORES];
     logic [63:0]          t_addr  [NUM_CORES];
     logic [63:0]          t_wdata [NUM_CORES];
     logic [7:0]           t_wmask [NUM_CORES];
@@ -76,6 +100,9 @@ module riscv_quad_cluster
     logic [NUM_CORES-1:0] msip;
     logic [63:0]          mtimecmp [NUM_CORES];
     logic [63:0]          mtime;
+    logic [NUM_CORES-1:0] meip, seip;
+    logic                 uart_irq;
+    logic [63:0]          uart_rdata, plic_rdata;
 
     genvar c;
     generate
@@ -89,9 +116,13 @@ module riscv_quad_cluster
                 .rst_n         (rst_n),
                 .imem_addr_o   (imem_addr[c]),
                 .imem_rdata_i  (imem_rdata[c]),
+                .imem2_addr_o  (imem2_addr[c]),
+                .imem2_rdata_i (imem2_rdata[c]),
                 .bus_req_o     (t_req[c]),
                 .bus_we_o      (t_we[c]),
                 .bus_line_o    (t_line[c]),
+                .bus_amo_o     (t_amo[c]),
+                .bus_amo_f5_o  (t_amo_f5[c]),
                 .bus_addr_o    (t_addr[c]),
                 .bus_wdata_o   (t_wdata[c]),
                 .bus_wmask_o   (t_wmask[c]),
@@ -104,7 +135,9 @@ module riscv_quad_cluster
                 .snoop_wmask_i (snoop_wmask),
                 .irq_msip_i    (msip[c]),
                 .irq_mtip_i    (mtime >= mtimecmp[c]),
-                .irq_meip_i    (1'b0),
+                .irq_meip_i    (meip[c]),
+                .irq_seip_i    (seip[c]),
+                .mtime_i       (mtime),
                 .core_stall_o  (core_stall_o[c]),
                 .commit_valid_o(commit_valid_o[c]),
                 .minstret_o    (minstret_o[c])
@@ -114,13 +147,18 @@ module riscv_quad_cluster
 
     // ---------------- instruction fetch ports ----------------
     always_comb begin
-        for (int i = 0; i < NUM_CORES; i++)
-            for (int j = 0; j < DECODE_WIDTH; j++) begin
+        for (int i = 0; i < NUM_CORES; i++) begin
+            logic [63:0] a2, d2;
+            for (int j = 0; j < DECODE_WIDTH + 1; j++) begin
                 logic [63:0] a, d;
                 a = imem_addr[i] + 64'(4 * j);
                 d = in_ram(a) ? mem[widx(a)] : 64'd0;
                 imem_rdata[i][j] = a[2] ? d[63:32] : d[31:0];
             end
+            a2 = imem2_addr[i];
+            d2 = in_ram(a2) ? mem[widx(a2)] : 64'd0;
+            imem2_rdata[i] = a2[2] ? d2[63:32] : d2[31:0];
+        end
     end
 
     // ---------------- bus arbitration ----------------
@@ -161,21 +199,111 @@ module riscv_quad_cluster
                     if (64'(h) == ((off - 64'h4000) >> 3)) r = mtimecmp[h];
             end
         end else if (a >= UART && a < UART + 64'h100 && a[7:3] == 5'd0) begin
-            r = 64'h60 << 40;  // LSR: transmitter empty
+            r = uart_rdata;
+        end else if (a >= PLIC && a < PLIC + 64'h400_0000) begin
+            r = plic_rdata;
         end
         return r;
     endfunction
 
+    // ---------------- UART and PLIC ----------------
+    wire uart_sel = any && !t_line[g] && ga >= UART && ga < UART + 64'h8;
+    wire plic_sel = any && !t_line[g] && ga >= PLIC && ga < PLIC + 64'h400_0000;
+
+    uart16550 u_uart (
+        .clk       (clk),
+        .rst_n     (rst_n),
+        .req_i     (uart_sel),
+        .we_i      (t_we[g]),
+        .wdata_i   (t_wdata[g]),
+        .mask_i    (t_wmask[g]),
+        .rdata_o   (uart_rdata),
+        .irq_o     (uart_irq),
+        .tx_valid_o(uart_tx_valid_o),
+        .tx_data_o (uart_tx_data_o),
+        .rx_valid_i(uart_rx_valid_i),
+        .rx_data_i (uart_rx_data_i),
+        .rx_ready_o(uart_rx_ready_o)
+    );
+
+    logic [31:1] plic_src;
+    always_comb begin
+        plic_src    = '0;
+        plic_src[1] = uart_irq;
+    end
+
+    plic #(.NSRC(31), .NHART(NUM_CORES)) u_plic (
+        .clk    (clk),
+        .rst_n  (rst_n),
+        .req_i  (plic_sel),
+        .we_i   (t_we[g]),
+        .off_i  (ga[25:0]),
+        .wdata_i(t_wdata[g]),
+        .mask_i (t_wmask[g]),
+        .rdata_o(plic_rdata),
+        .src_i  (plic_src),
+        .meip_o (meip),
+        .seip_o (seip)
+    );
+
+    // ---------------- atomics ----------------
+    logic        amo_wr;      // the granted atomic writes RAM
+    logic [63:0] amo_wd;      // its write data, byte lanes positioned like a store
+    logic        sc_fail;
+
+    function automatic logic [63:0] amo_op(input logic [4:0] f5, input logic w,
+                                           input logic [63:0] old, input logic [63:0] src);
+        logic [63:0] a, b;
+        a = w ? {{32{old[31]}}, old[31:0]} : old;
+        b = w ? {{32{src[31]}}, src[31:0]} : src;
+        case (f5)
+            5'b00001: return b;                                        // AMOSWAP
+            5'b00000: return a + b;                                    // AMOADD
+            5'b00100: return a ^ b;                                    // AMOXOR
+            5'b01100: return a & b;                                    // AMOAND
+            5'b01000: return a | b;                                    // AMOOR
+            5'b10000: return ($signed(a) < $signed(b)) ? a : b;        // AMOMIN
+            5'b10100: return ($signed(a) < $signed(b)) ? b : a;        // AMOMAX
+            5'b11000: return (a < b) ? a : b;                          // AMOMINU
+            default:  return (a < b) ? b : a;                          // AMOMAXU
+        endcase
+    endfunction
+
+    always_comb begin
+        logic        w;
+        logic [5:0]  sh;
+        logic [63:0] old, src, nv;
+        w       = (t_wmask[g] != 8'hFF);              // .W: four byte lanes
+        sh      = {w & t_wmask[g][4], 5'd0};   // bus addresses are doubleword aligned
+        old     = (in_ram(ga) ? mem[widx(ga)] : 64'd0) >> sh;
+        src     = t_wdata[g] >> sh;
+        sc_fail = !(resv_valid[g] && resv_line[g] == ga[63:6]);
+        amo_wr  = 1'b0;
+        nv      = '0;
+        if (any && t_amo[g] && in_ram(ga)) begin
+            if (t_amo_f5[g] == AMO_SC) begin
+                amo_wr = !sc_fail;
+                nv     = src;
+            end else if (t_amo_f5[g] != AMO_LR) begin
+                amo_wr = 1'b1;
+                nv     = amo_op(t_amo_f5[g], w, old, src);
+            end
+        end
+        amo_wd = nv << sh;
+    end
+
     always_comb begin
         bus_rdata = in_ram(ga) ? mem[widx(ga)] : mmio_read(ga);
+        if (t_amo[g] && t_amo_f5[g] == AMO_SC)
+            bus_rdata = {63'd0, sc_fail} << {(t_wmask[g] != 8'hFF) & t_wmask[g][4], 5'd0};
         for (int w = 0; w < 8; w++) begin
             logic [63:0] la;
             la = {ga[63:6], 6'd0} + 64'(8 * w);
             bus_rline[w*64 +: 64] = in_ram(la) ? mem[widx(la)] : 64'd0;
         end
-        snoop_valid = any && t_we[g] && in_ram(ga);
+        snoop_valid = any && (t_we[g] || amo_wr) && in_ram(ga);
         snoop_addr  = ga;
-        snoop_wdata = t_wdata[g];
+        snoop_wdata = t_amo[g] ? amo_wd : t_wdata[g];
         snoop_wmask = t_wmask[g];
     end
 
@@ -188,13 +316,25 @@ module riscv_quad_cluster
             exit_valid_o    <= 1'b0;
             exit_src_o      <= 1'b0;
             exit_val_o      <= '0;
-            uart_tx_valid_o <= 1'b0;
-            uart_tx_data_o  <= '0;
             for (int h = 0; h < NUM_CORES; h++) mtimecmp[h] <= '1;
+            resv_valid      <= '0;
+            for (int h = 0; h < NUM_CORES; h++) resv_line[h] <= '0;
         end else begin
+            // LR reservations: set by LR, dropped by the hart's own SC, and by
+            // any other hart's write to the reserved line
+            if (any && (t_we[g] || amo_wr) && in_ram(ga))
+                for (int h = 0; h < NUM_CORES; h++)
+                    if (h != int'(g) && resv_line[h] == ga[63:6]) resv_valid[h] <= 1'b0;
+            if (any && t_amo[g]) begin
+                if (t_amo_f5[g] == AMO_LR) begin
+                    resv_valid[g] <= in_ram(ga);
+                    resv_line[g]  <= ga[63:6];
+                end else if (t_amo_f5[g] == AMO_SC) begin
+                    resv_valid[g] <= 1'b0;
+                end
+            end
             mtime           <= mtime + 64'd1;
             exit_valid_o    <= 1'b0;
-            uart_tx_valid_o <= 1'b0;
             if (any) rr <= CB'((int'(g) + 1) % NUM_CORES);
 
             if (any && t_we[g]) begin
@@ -219,9 +359,6 @@ module riscv_quad_cluster
                                 for (int b = 0; b < 8; b++)
                                     if (wm[b]) mtimecmp[h][b*8 +: 8] <= wd[b*8 +: 8];
                     end
-                end else if (ga == UART && wm[0]) begin
-                    uart_tx_valid_o <= 1'b1;
-                    uart_tx_data_o  <= wd[7:0];
                 end else if (ga == FINISHER && wm[0]) begin
                     if (wd[15:0] == 16'h5555 || wd[15:0] == 16'h3333) begin
                         exit_valid_o <= 1'b1;
@@ -237,9 +374,9 @@ module riscv_quad_cluster
     always_ff @(posedge clk) begin
         if (load_en_i) begin
             if (in_ram(load_addr_i)) mem[widx(load_addr_i)] <= load_data_i;
-        end else if (any && t_we[g] && in_ram(ga)) begin
+        end else if (any && (t_we[g] || amo_wr) && in_ram(ga)) begin
             for (int b = 0; b < 8; b++)
-                if (t_wmask[g][b]) mem[widx(ga)][b*8 +: 8] <= t_wdata[g][b*8 +: 8];
+                if (t_wmask[g][b]) mem[widx(ga)][b*8 +: 8] <= (t_amo[g] ? amo_wd[b*8 +: 8] : t_wdata[g][b*8 +: 8]);
         end
     end
 

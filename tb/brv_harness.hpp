@@ -36,7 +36,11 @@ static Harness* g_harness = nullptr;
 class Harness {
 public:
     static constexpr uint64_t RAM_BASE = 0x80000000ULL;
+#ifdef BRV_RAM_MB
+    static constexpr uint64_t RAM_BYTES = uint64_t(BRV_RAM_MB) << 20;
+#else
     static constexpr uint64_t RAM_BYTES = 8ULL << 20;
+#endif
 
     iss::Memory mem{RAM_BYTES};
     std::vector<iss::Hart> harts;
@@ -63,6 +67,11 @@ public:
     void on_commit(int h, uint64_t pc, uint32_t inst, int rd_we, int rd, uint64_t rd_val,
                    uint64_t maddr, uint64_t mdata) {
         if (failed) return;
+        if (trace_commits && cycle >= trace_from) {
+            --trace_commits;
+            printf("  commit hart %d cycle %" PRIu64 " pc %016" PRIx64 " inst %08x priv %u\n", h, cycle, pc, inst,
+                   harts[unsigned(h)].priv);
+        }
         last_retire_cycle = cycle;
         iss::Hart& H = harts[unsigned(h)];
         char buf[512];
@@ -71,18 +80,30 @@ public:
                      h, cycle, pc, H.pc);
             return fail(buf);
         }
-        uint32_t in = H.fetch();
-        if (in != inst) {
-            snprintf(buf, sizeof buf, "hart %d pc %016" PRIx64 ": instruction %08x, memory holds %08x", h, pc, inst, in);
-            return fail(buf);
-        }
-        iss::Outcome o = H.execute(in);
+        iss::Outcome o = H.step();
+        uint32_t in = o.inst;
+        if (trace_mmio && cycle >= trace_from && (o.is_load || o.is_store) &&
+            o.paddr >= 0x0C000000 && o.paddr < 0x10000100)
+            printf("  mmio cycle %" PRIu64 " pc %016" PRIx64 " %s pa %08" PRIx64 " rd %016" PRIx64
+                   " st %016" PRIx64 "\n", cycle, pc, o.is_store ? "store" : "load ", o.paddr, rd_val, mdata);
         if (o.trap) {
             snprintf(buf, sizeof buf, "hart %d pc %016" PRIx64 " inst %08x: retired, but the reference traps (cause %" PRIu64 ")",
                      h, pc, in, o.cause);
             return fail(buf);
         }
-        bool dut_we = rd_we && rd != 0;
+        if (in != inst) {
+            snprintf(buf, sizeof buf, "hart %d pc %016" PRIx64 ": instruction %08x, memory holds %08x", h, pc, inst, in);
+            return fail(buf);
+        }
+        // the RTL reports FP destination registers as rd 32..63
+        bool dut_fwe = rd_we && rd >= 32;
+        if (dut_fwe != o.f_we || (o.f_we && (unsigned(rd) != 32 + o.frd || (!o.nondet && rd_val != o.f_val)))) {
+            snprintf(buf, sizeof buf,
+                     "hart %d pc %016" PRIx64 " inst %08x: f write f%d=%016" PRIx64 " (we %d), reference f%u=%016" PRIx64 " (we %d)",
+                     h, pc, in, rd - 32, rd_val, dut_fwe, o.frd, o.f_val, o.f_we);
+            return fail(buf);
+        }
+        bool dut_we = rd_we && rd != 0 && rd < 32;
         if (dut_we != o.rd_we || (o.rd_we && (unsigned(rd) != o.rd || (!o.nondet && rd_val != o.rd_val)))) {
             snprintf(buf, sizeof buf,
                      "hart %d pc %016" PRIx64 " inst %08x: rd write x%d=%016" PRIx64 " (we %d), reference x%u=%016" PRIx64 " (we %d)",
@@ -94,21 +115,43 @@ public:
                      h, pc, maddr, o.maddr);
             return fail(buf);
         }
+        if (o.sc && rd_val > 1) {
+            snprintf(buf, sizeof buf, "hart %d pc %016" PRIx64 ": SC returned %016" PRIx64 ", must be 0 or 1", h, pc, rd_val);
+            return fail(buf);
+        }
         if (o.is_store) {
             uint64_t m = o.msize == 8 ? ~0ULL : ((1ULL << (8 * o.msize)) - 1);
-            if ((mdata & m) != o.mdata) {
+            // the RTL reports rs2 for an AMO; the reference holds the value to write
+            uint64_t want = o.amo ? (H.x[(inst >> 20) & 31] & m) : o.mdata;
+            if ((mdata & m) != want) {
                 snprintf(buf, sizeof buf, "hart %d pc %016" PRIx64 ": store data %016" PRIx64 ", reference %016" PRIx64,
-                         h, pc, mdata & m, o.mdata);
+                         h, pc, mdata & m, want);
                 return fail(buf);
             }
-            if (mem.in_ram(o.maddr, o.msize)) pending.push_back({o.maddr, o.msize, o.mdata});
+            if (mem.in_ram(o.paddr, o.msize) && !(o.sc && rd_val != 0))
+                pending.push_back({o.paddr, o.msize, o.mdata});
         }
         H.retire(o, o.nondet, rd_val);
         ++res.retired;
     }
 
+    std::string exit_on;        // +exit_on=TEXT: pass once the console has printed TEXT
+    std::string input;          // +input=TEXT: typed into the UART ...
+    std::string input_after;    // ... once the console has printed this (+input_after=TEXT)
+    size_t input_pos = 0;
+    uint64_t next_input_cycle = 0;
+    uint64_t trace_from = 0;    // +trace_from=CYCLE: traces below start at this cycle
+    bool trace_mmio = false;    // +mmio: print device loads and stores (PLIC, UART)
+    unsigned trace_traps = 0;   // +traps=N: print the first N traps
+    unsigned trace_commits = 0; // +commits=N: print the first N retired instructions
+
     void on_trap(int h, uint64_t cause, uint64_t epc, uint64_t tval) {
         if (failed) return;
+        if (trace_traps && cycle >= trace_from) {
+            --trace_traps;
+            printf("  trap hart %d cycle %" PRIu64 " cause %" PRIx64 " epc %016" PRIx64 " tval %016" PRIx64 "\n",
+                   h, cycle, cause, epc, tval);
+        }
         last_retire_cycle = cycle;
         iss::Hart& H = harts[unsigned(h)];
         char buf[512];
@@ -118,7 +161,7 @@ public:
         }
         if (cause >> 63) {
             unsigned code = unsigned(cause & 63);
-            if (!H.mie_bit || !((H.mie >> code) & 1)) {
+            if (!H.irq_enabled(code)) {
                 snprintf(buf, sizeof buf, "hart %d pc %016" PRIx64 ": interrupt %u taken while disabled", h, epc, code);
                 return fail(buf);
             }
@@ -126,12 +169,12 @@ public:
             ++res.irqs;
             return;
         }
-        iss::Outcome o = H.execute(H.fetch());
+        iss::Outcome o = H.step();
         if (!o.trap || o.cause != cause || o.tval != tval) {
             snprintf(buf, sizeof buf,
                      "hart %d pc %016" PRIx64 " inst %08x: trap cause %" PRIu64 " tval %016" PRIx64
                      ", reference trap=%d cause %" PRIu64 " tval %016" PRIx64,
-                     h, epc, H.fetch(), cause, tval, o.trap, o.cause, o.tval);
+                     h, epc, o.inst, cause, tval, o.trap, o.cause, o.tval);
             return fail(buf);
         }
         H.take_trap(cause, tval);
@@ -153,13 +196,26 @@ public:
         v = (v & ~(0xFFFFFFFFULL << sh)) | (uint64_t(w) << sh);
         mem.write(a, 4, w);
     }
-    void add_bytes(uint64_t a, const uint8_t* p, size_t n) {
+    bool add_bytes(uint64_t a, const uint8_t* p, size_t n) {
+        if (!mem.in_ram(a, unsigned(n ? 1 : 0)) || (n && !mem.in_ram(a + n - 1, 1))) {
+            fprintf(stderr, "image bytes %016" PRIx64 "+%zx are outside RAM\n", a, n);
+            return false;
+        }
         for (size_t i = 0; i < n; ++i) {
             uint64_t d = (a + i) & ~7ULL;
             unsigned sh = unsigned((a + i) & 7) * 8;
             image[d] = (image[d] & ~(0xFFULL << sh)) | (uint64_t(p[i]) << sh);
             mem.write(a + i, 1, p[i]);
         }
+        return true;
+    }
+
+    // A flat binary at a physical address (e.g. OpenSBI's fw_*.bin, a kernel Image).
+    bool load_bin(const std::string& path, uint64_t addr) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return false;
+        std::vector<uint8_t> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        return add_bytes(addr, b.data(), b.size());
     }
 
     // Minimal ELF64 loader: PT_LOAD segments and the "tohost" symbol.
@@ -179,7 +235,7 @@ public:
             size_t ph = size_t(phoff) + 56 * i;
             if (rd(ph, 4) != 1) continue;
             uint64_t off = rd(ph + 8, 8), paddr = rd(ph + 24, 8), filesz = rd(ph + 32, 8);
-            add_bytes(paddr, &b.at(size_t(off)), size_t(filesz));
+            if (!add_bytes(paddr, &b.at(size_t(off)), size_t(filesz))) return false;
         }
         tohost = 0;
         for (unsigned i = 0; i < shnum; ++i) {
@@ -209,6 +265,8 @@ public:
         };
         top->rst_n = 0;
         top->load_en_i = 0;
+        top->uart_rx_valid_i = 0;
+        top->uart_rx_data_i = 0;
         top->tohost_addr_i = tohost;
         top->clk = 0;
         top->eval();
@@ -230,6 +288,19 @@ public:
                 char ch = char(top->uart_tx_data_o);
                 res.uart += ch;
                 if (verbose) { putchar(ch); fflush(stdout); }
+                if (!exit_on.empty() && res.uart.size() >= exit_on.size() &&
+                    res.uart.compare(res.uart.size() - exit_on.size(), exit_on.size(), exit_on) == 0) {
+                    res.pass = true;
+                    break;
+                }
+            }
+            // typed input: one byte at a time, a few thousand cycles apart
+            top->uart_rx_valid_i = 0;
+            if (input_pos < input.size() && cycle >= next_input_cycle && top->uart_rx_ready_o &&
+                (input_after.empty() || res.uart.find(input_after) != std::string::npos)) {
+                top->uart_rx_valid_i = 1;
+                top->uart_rx_data_i = uint8_t(input[input_pos++]);
+                next_input_cycle = cycle + 5000;
             }
             if (top->exit_valid_o) {
                 uint64_t v = top->exit_val_o;
@@ -244,7 +315,7 @@ public:
             }
             if (cycle - last_retire_cycle > 20000) fail("no instruction retired for 20000 cycles (deadlock)");
         }
-        if (!failed && !top->exit_valid_o && cycle >= max_cycles) fail("cycle limit reached");
+        if (!failed && !res.pass && !top->exit_valid_o && cycle >= max_cycles) fail("cycle limit reached");
         if (failed) res.pass = false;
         res.cycles = cycle;
         return res;

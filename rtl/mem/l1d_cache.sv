@@ -21,6 +21,8 @@ module l1d_cache
     input  logic [63:0]   addr_i,
     input  logic [1:0]    size_i,
     input  logic [63:0]   wdata_i,
+    input  logic          amo_i,        // LR, SC or AMO: always performed by the cluster bus
+    input  logic [4:0]    amo_f5_i,
     output logic          ready_o,
     output logic [63:0]   rdata_o,      // aligned doubleword containing addr_i
 
@@ -28,6 +30,8 @@ module l1d_cache
     output logic          bus_req_o,
     output logic          bus_we_o,
     output logic          bus_line_o,   // read a whole 64-byte line
+    output logic          bus_amo_o,    // atomic read-modify-write (old value on bus_rdata_i)
+    output logic [4:0]    bus_amo_f5_o,
     output logic [63:0]   bus_addr_o,
     output logic [63:0]   bus_wdata_o,  // byte lanes already positioned
     output logic [7:0]    bus_wmask_o,
@@ -69,13 +73,20 @@ module l1d_cache
         bus_req_o   = 1'b0;
         bus_we_o    = we_i;
         bus_line_o  = 1'b0;
+        bus_amo_o   = 1'b0;
+        bus_amo_f5_o = amo_f5_i;
         bus_addr_o  = {addr_i[63:3], 3'b000};
         bus_wdata_o = wdata_i << {addr_i[2:0], 3'b000};
         bus_wmask_o = mask;
         ready_o     = 1'b0;
         rdata_o     = data[idx][addr_i[5:3]*64 +: 64];
         if (req_i) begin
-            if (we_i) begin
+            if (amo_i) begin
+                bus_req_o = 1'b1;           // the bus updates every L1 copy through the snoop
+                bus_amo_o = 1'b1;
+                ready_o   = bus_gnt_i;
+                rdata_o   = bus_rdata_i;
+            end else if (we_i) begin
                 bus_req_o = 1'b1;
                 ready_o   = bus_gnt_i;
             end else if (hit) begin
@@ -96,7 +107,7 @@ module l1d_cache
         if (!rst_n) begin
             valid <= '0;
         end else begin
-            if (req_i && !we_i && !hit && cacheable && bus_gnt_i) begin
+            if (req_i && !amo_i && !we_i && !hit && cacheable && bus_gnt_i) begin
                 valid[idx] <= 1'b1;
                 tag[idx]   <= atag;
                 data[idx]  <= bus_rline_i;
