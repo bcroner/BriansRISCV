@@ -109,37 +109,69 @@ struct Hart {
         return (f >> 2) & 1;
     }
 
-    // Translate va for an access; false means a page fault.
-    bool translate(uint64_t va, int acc, uint64_t& pa) const {
+    // ---------------- PMP ----------------
+    uint8_t pmp_cfg(unsigned i) const { return uint8_t((i < 8 ? pmpcfg0 : pmpcfg2) >> (8 * (i & 7))); }
+
+    bool pmp_ok(uint64_t pa, uint64_t len, int acc, unsigned ep) const {
+        uint64_t end = pa + len;
+        for (unsigned i = 0; i < 16; ++i) {
+            uint8_t c = pmp_cfg(i);
+            unsigned a = (c >> 3) & 3;
+            if (!a) continue;
+            uint64_t lo, hi, ad = pmpaddr[i];
+            if (a == 1) { lo = i ? pmpaddr[i - 1] << 2 : 0; hi = ad << 2; }
+            else if (a == 2) { lo = ad << 2; hi = lo + 4; }
+            else { uint64_t m = ad ^ (ad + 1); lo = (ad & ~m) << 2; hi = ((ad & ~m) + m + 1) << 2; }
+            if (!(pa < hi && end > lo)) continue;
+            if (pa < lo || end > hi) return false;                  // partial match
+            if (ep == 3 && !(c & 0x80)) return true;
+            return acc == FETCH ? (c >> 2) & 1 : acc == LOAD ? c & 1 : (c >> 1) & 1;
+        }
+        return ep == 3;
+    }
+
+    enum Xlat { XL_OK, XL_PAGE, XL_ACCESS };
+
+    // Translate va for an access and check PMP on the result.
+    Xlat translate(uint64_t va, int acc, uint64_t& pa, unsigned len) const {
         unsigned ep = (acc != FETCH && mprv && priv == 3) ? mpp : priv;
-        if (ep == 3 || (satp >> 60) != 8) { pa = va; return true; }
-        if (uint64_t(int64_t(va << 25) >> 25) != va) return false;
+        Xlat x = walk(va, acc, ep, pa);
+        if (x != XL_OK) return x;
+        return pmp_ok(pa, len, acc, ep) ? XL_OK : XL_ACCESS;
+    }
+
+    Xlat walk(uint64_t va, int acc, unsigned ep, uint64_t& pa) const {
+        if (ep == 3 || (satp >> 60) != 8) { pa = va; return XL_OK; }
+        if (uint64_t(int64_t(va << 25) >> 25) != va) return XL_PAGE;
         const uint64_t PPN = (1ULL << 44) - 1;
         uint64_t a = (satp & PPN) << 12;
         for (int lvl = 2; lvl >= 0; --lvl) {
             uint64_t pa_pte = a + ((va >> (12 + 9 * lvl)) & 511) * 8;
-            uint64_t pte = mem->in_ram(pa_pte, 8) ? mem->read(pa_pte, 8) : 0;
+            // page tables must be in RAM; their reads are checked by PMP as S-mode loads
+            if (!mem->in_ram(pa_pte, 8) || !pmp_ok(pa_pte, 8, LOAD, 1)) return XL_ACCESS;
+            uint64_t pte = mem->read(pa_pte, 8);
             bool v = pte & 1, r = (pte >> 1) & 1, w = (pte >> 2) & 1, x = (pte >> 3) & 1;
-            if (!v || (!r && w) || (pte >> 54)) return false;
+            if (!v || (!r && w) || (pte >> 54)) return XL_PAGE;
             uint64_t ppn = (pte >> 10) & PPN;
             if (r || x) {
-                if (lvl > 0 && (ppn & ((1ULL << (9 * lvl)) - 1))) return false;   // misaligned superpage
-                if (!pte_allows(pte & 0xFF, acc, ep)) return false;
+                if (lvl > 0 && (ppn & ((1ULL << (9 * lvl)) - 1))) return XL_PAGE;   // misaligned superpage
+                if (!pte_allows(pte & 0xFF, acc, ep)) return XL_PAGE;
                 uint64_t m = (1ULL << (12 + 9 * lvl)) - 1;
                 pa = ((ppn << 12) & ~m) | (va & m);
-                return true;
+                return XL_OK;
             }
-            if (lvl == 0 || (pte & 0xD0)) return false;   // D, A or U set on a non-leaf
+            if (lvl == 0 || (pte & 0xD0)) return XL_PAGE;   // D, A or U set on a non-leaf
             a = ppn << 12;
         }
-        return false;
+        return XL_PAGE;
     }
 
     // Fetch (with translation) and execute the instruction at pc.
     Outcome step() const {
         uint64_t pa;
-        if (!translate(pc, FETCH, pa)) {
-            Outcome o; o.trap = true; o.cause = 12; o.tval = pc; o.npc = pc + 4;
+        Xlat x = translate(pc, FETCH, pa, 4);
+        if (x != XL_OK) {
+            Outcome o; o.trap = true; o.cause = x == XL_PAGE ? 12 : 1; o.tval = pc; o.npc = pc + 4;
             return o;
         }
         uint32_t in = mem->in_ram(pa, 4) ? uint32_t(mem->read(pa, 4)) : 0;
@@ -255,11 +287,20 @@ struct Hart {
             case 0x180:
                 if ((v >> 60) == 0 || (v >> 60) == 8) satp = (v & (0xFULL << 60)) | (v & ((1ULL << 44) - 1));
                 break;
-            case 0x3A0: pmpcfg0 = v; break;
-            case 0x3A2: pmpcfg2 = v; break;
+            case 0x3A0: case 0x3A2: {
+                uint64_t& r = a == 0x3A0 ? pmpcfg0 : pmpcfg2;
+                for (unsigned k = 0; k < 8; ++k)
+                    if (!((r >> (8 * k + 7)) & 1)) r = (r & ~(0xFFULL << (8 * k))) | (v & (0xFFULL << (8 * k)));
+                break;
+            }
             case 0xB02: minstret = v; break;
             default:
-                if (a >= 0x3B0 && a <= 0x3BF) pmpaddr[a & 15] = v & ((1ULL << 54) - 1);
+                if (a >= 0x3B0 && a <= 0x3BF) {
+                    unsigned i = a & 15;
+                    uint8_t nxt = i < 15 ? pmp_cfg(i + 1) : 0;
+                    if (!(pmp_cfg(i) & 0x80) && !((nxt & 0x80) && ((nxt >> 3) & 3) == 1))
+                        pmpaddr[i] = v & ((1ULL << 54) - 1);
+                }
                 break;
         }
     }
@@ -315,7 +356,9 @@ struct Hart {
                 uint64_t ad = a + uint64_t(immI);
                 if (ad & (n - 1)) { o.trap = true; o.cause = 4; o.tval = ad; return o; }
                 uint64_t pa;
-                if (!translate(ad, LOAD, pa)) { o.trap = true; o.cause = 13; o.tval = ad; return o; }
+                if (Xlat x = translate(ad, LOAD, pa, n); x != XL_OK) {
+                    o.trap = true; o.cause = x == XL_PAGE ? 13 : 5; o.tval = ad; return o;
+                }
                 o.is_load = true; o.maddr = ad; o.paddr = pa; o.msize = n;
                 uint64_t v = 0;
                 if (mem->in_ram(pa, n)) v = mem->read(pa, n); else o.nondet = true;
@@ -329,7 +372,9 @@ struct Hart {
                 uint64_t ad = a + uint64_t(immS);
                 if (ad & (n - 1)) { o.trap = true; o.cause = 6; o.tval = ad; return o; }
                 uint64_t pa;
-                if (!translate(ad, STORE, pa)) { o.trap = true; o.cause = 15; o.tval = ad; return o; }
+                if (Xlat x = translate(ad, STORE, pa, n); x != XL_OK) {
+                    o.trap = true; o.cause = x == XL_PAGE ? 15 : 7; o.tval = ad; return o;
+                }
                 o.is_store = true; o.maddr = ad; o.paddr = pa; o.msize = n;
                 o.mdata = n == 8 ? b : (b & ((1ULL << (8 * n)) - 1));
                 break;
@@ -432,8 +477,10 @@ struct Hart {
                 unsigned n = f3 == 2 ? 4 : 8;
                 if (a & (n - 1)) { o.trap = true; o.cause = f5 == 2 ? 4 : 6; o.tval = a; return o; }
                 uint64_t pa;
-                if (!translate(a, f5 == 2 ? LOAD : STORE, pa)) {
-                    o.trap = true; o.cause = f5 == 2 ? 13 : 15; o.tval = a; return o;
+                if (Xlat x = translate(a, f5 == 2 ? LOAD : STORE, pa, n); x != XL_OK) {
+                    o.trap = true; o.tval = a;
+                    o.cause = x == XL_PAGE ? (f5 == 2 ? 13 : 15) : (f5 == 2 ? 5 : 7);
+                    return o;
                 }
                 o.maddr = a; o.paddr = pa; o.msize = n;
                 uint64_t m = n == 8 ? ~0ULL : 0xFFFFFFFFULL;

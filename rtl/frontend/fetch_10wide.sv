@@ -18,7 +18,8 @@ module fetch_10wide
     // Instruction memory port (DECODE_WIDTH words starting at imem_addr_o)
     output logic [XLEN-1:0]         fetch_va_o,      // virtual pc, to the TLB
     input  logic [XLEN-1:0]         fetch_pa_i,      // its physical address
-    input  logic                    fetch_ok_i,      // translation usable (or off)
+    input  logic                    fetch_ok_i,      // translation and PMP allow pc
+    input  logic                    fetch_one_i,     // PMP allows only the first word
     output logic [XLEN-1:0]         imem_addr_o,
     input  logic [31:0]             imem_rdata_i    [DECODE_WIDTH],
 
@@ -92,7 +93,7 @@ module fetch_10wide
             ins      = imem_rdata_i[i];
             ipc      = pc + XLEN'(4 * i);
             b_npc[i] = ipc + 64'd4;
-            if (!ctl_found && !cut && ipc[63:12] != pc[63:12]) begin
+            if (!ctl_found && !cut && (ipc[63:12] != pc[63:12] || (fetch_one_i && i != 0))) begin
                 cut     = 1'b1;          // the bundle stops at the end of the page
                 next_pc = ipc;
             end

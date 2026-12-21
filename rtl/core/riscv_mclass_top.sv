@@ -5,7 +5,10 @@
 //     -> reorder buffer -> in-order retirement (loads, stores, CSRs, traps)
 module riscv_mclass_top
     import riscv_mclass_pkg::*;
-(
+#(
+    parameter logic [63:0] RAM_BASE  = 64'h8000_0000,
+    parameter logic [63:0] RAM_BYTES = 64'h0080_0000
+)(
     input  logic                    clk,
     input  logic                    rst_n,
     input  logic [XLEN-1:0]         hart_id_i,
@@ -80,13 +83,47 @@ module riscv_mclass_top
     );
 
     // fetch translation: on in S and U when satp.MODE is Sv39 (MPRV does not apply)
+    logic [127:0]     pmp_cfg;
+    logic [16*54-1:0] pmp_addr;
+    logic             pmp_one_ok, pmp_all_ok, fetch_one;
+    logic [12:0]      fetch_len;
+
     always_comb begin
         logic xl;
-        xl       = (satp[63:60] == 4'd8) && (priv != 2'd3);
-        fetch_pa = xl ? {8'd0, ia_ppn, fetch_va[11:0]} : fetch_va;
-        fetch_ok = !xl || (fetch_va[63:39] == {25{fetch_va[38]}} && ia_hit &&
-                           pte_allows(ia_perm, ACC_FETCH, priv, sum, mxr));
+        xl        = (satp[63:60] == 4'd8) && (priv != 2'd3);
+        fetch_pa  = xl ? {8'd0, ia_ppn, fetch_va[11:0]} : fetch_va;
+        fetch_len = (13'd4096 - {1'b0, fetch_pa[11:0]} < 13'(4 * DECODE_WIDTH))
+                    ? 13'd4096 - {1'b0, fetch_pa[11:0]} : 13'(4 * DECODE_WIDTH);
     end
+
+    always_comb begin
+        logic xl;
+        xl        = (satp[63:60] == 4'd8) && (priv != 2'd3);
+        fetch_ok  = pmp_one_ok &&
+                    (!xl || (fetch_va[63:39] == {25{fetch_va[38]}} && ia_hit &&
+                             pte_allows(ia_perm, ACC_FETCH, priv, sum, mxr)));
+        fetch_one = !pmp_all_ok;   // the bundle straddles a PMP region: fetch one at a time
+    end
+
+    pmp_check u_pmp_one (
+        .cfg_i (pmp_cfg),
+        .addr_i(pmp_addr),
+        .pa_i  (fetch_pa),
+        .len_i (13'd4),
+        .priv_i(priv),
+        .acc_i (ACC_FETCH),
+        .ok_o  (pmp_one_ok)
+    );
+
+    pmp_check u_pmp_all (
+        .cfg_i (pmp_cfg),
+        .addr_i(pmp_addr),
+        .pa_i  (fetch_pa),
+        .len_i (fetch_len),
+        .priv_i(priv),
+        .acc_i (ACC_FETCH),
+        .ok_o  (pmp_all_ok)
+    );
 
     // fetch
     logic [DECODE_WIDTH-1:0] fb_valid, fb_pred_taken;
@@ -160,6 +197,7 @@ module riscv_mclass_top
         .fetch_va_o     (fetch_va),
         .fetch_pa_i     (fetch_pa),
         .fetch_ok_i     (fetch_ok),
+        .fetch_one_i    (fetch_one),
         .imem_addr_o    (imem_addr_o),
         .imem_rdata_i   (imem_rdata_i),
         .bp_pc_o        (bp_pc),
@@ -306,7 +344,7 @@ module riscv_mclass_top
         .mdu_wb_data_o (mdu_wb_data)
     );
 
-    rob_640 u_rob (
+    rob_640 #(.RAM_BASE(RAM_BASE), .RAM_BYTES(RAM_BYTES)) u_rob (
         .clk           (clk),
         .rst_n         (rst_n),
         .hart_id_i     (hart_id_i),
@@ -364,6 +402,8 @@ module riscv_mclass_top
         .tlb_fill_ppn_o(t_fill_ppn),
         .tlb_fill_perm_o(t_fill_perm),
         .tlb_flush_o   (t_flush),
+        .pmp_cfg_o     (pmp_cfg),
+        .pmp_addr_o    (pmp_addr),
         .minstret_o    (minstret_o)
     );
 

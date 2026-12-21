@@ -288,6 +288,8 @@ public:
             for (unsigned i = 0; i < items; ++i) item(P, h, true);
 
             P.emit(CSR(0x300, 8, 7, 0));                // csrci mstatus, MIE
+            P.li(27, 1ULL << 17);
+            P.emit(CSR(0x300, 27, 3, 0));               // csrc mstatus, MPRV (random code may set it)
             P.li(27, SYNC + 8 * h);
             P.emit(I(1, 0, 0, 26, 0x13));
             P.emit(S(0, 26, 27, 3, 0x23));              // sd 1, flag

@@ -49,7 +49,7 @@ module riscv_soc_tile
     logic            branch_flush;
     logic [XLEN-1:0] recover_pc;
 
-    riscv_mclass_top u_core (
+    riscv_mclass_top #(.RAM_BASE(RAM_BASE), .RAM_BYTES(RAM_BYTES)) u_core (
         .clk           (clk),
         .rst_n         (rst_n),
         .hart_id_i     (64'(CORE_HART_ID)),

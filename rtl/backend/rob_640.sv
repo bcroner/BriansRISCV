@@ -17,11 +17,16 @@
 // walker below reads the PTEs through the data port, fills the TLB, and the
 // access then proceeds. A C_IWALK marker from fetch is walked the same way
 // for its pc and then refetched. Faults are precise page-fault traps.
+// Every physical access is checked by PMP (access faults); page-table
+// reads are checked as supervisor loads and must fall in RAM.
 // Some fields of the shared uop/ROB structs are unused in this module.
 /* verilator lint_off UNUSEDSIGNAL */
 module rob_640
     import riscv_mclass_pkg::*;
-(
+#(
+    parameter logic [63:0] RAM_BASE  = 64'h8000_0000,   // page tables must live in RAM
+    parameter logic [63:0] RAM_BYTES = 64'h0080_0000
+)(
     input  logic                     clk,
     input  logic                     rst_n,
     input  logic [XLEN-1:0]          hart_id_i,
@@ -95,6 +100,10 @@ module rob_640
     output logic [43:0]              tlb_fill_ppn_o,
     output logic [7:0]               tlb_fill_perm_o,
     output logic                     tlb_flush_o,
+
+    // PMP state, for the fetch-side checks
+    output logic [127:0]             pmp_cfg_o,
+    output logic [16*54-1:0]         pmp_addr_o,
 
     output logic [63:0]              minstret_o
 );
@@ -291,6 +300,33 @@ module rob_640
     logic [63:0] w_addr, w_va;
     logic [63:0] pte;
     logic        w_bad, w_leaf, w_misal, w_ok_leaf;
+    logic        w_afault, w_addr_bad, pm_ok_hd, pm_ok_w, pmp_wr;
+    logic [12:0] hd_len;
+
+    always_comb begin
+        for (int k = 0; k < 16; k++) pmp_addr_o[k*54 +: 54] = csr_pmpaddr[k];
+        pmp_cfg_o = {csr_pmpcfg2, csr_pmpcfg0};
+    end
+
+    pmp_check u_pmp_hd (
+        .cfg_i (pmp_cfg_o),
+        .addr_i(pmp_addr_o),
+        .pa_i  (hd_pa),
+        .len_i (hd_len),
+        .priv_i(hd_ep),
+        .acc_i (hd_acc),
+        .ok_o  (pm_ok_hd)
+    );
+
+    pmp_check u_pmp_walk (
+        .cfg_i (pmp_cfg_o),
+        .addr_i(pmp_addr_o),
+        .pa_i  (w_addr),
+        .len_i (13'd8),
+        .priv_i(2'd1),          // implicit page-table reads are S-mode loads
+        .acc_i (ACC_LOAD),
+        .ok_o  (pm_ok_w)
+    );
     rob_entry_t  hd;
     logic        hd_mis;
 
@@ -300,6 +336,15 @@ module rob_640
         hd       = rob[head];
         hd_va    = (hd.cls == C_IWALK) ? hd.pc : hd.result;
         tlb_va_o = hd_va;
+    end
+
+    always_comb begin
+        hd_acc   = (hd.cls == C_IWALK) ? ACC_FETCH :
+                   (hd.cls == C_LOAD || (hd.cls == C_AMO && hd.inst[31:27] == AMO_LR)) ? ACC_LOAD : ACC_STORE;
+        hd_ep    = (hd.cls != C_IWALK && st_mprv && priv == PRV_M) ? st_mpp : priv;
+        hd_xlat  = (csr_satp[63:60] == 4'd8) && (hd_ep != PRV_M);
+        hd_pa    = hd_xlat ? {8'd0, tlb_ppn_i, hd_va[11:0]} : hd_va;
+        hd_len   = (hd.cls == C_IWALK) ? 13'd4 : (13'd1 << hd.funct3[1:0]);
     end
 
     always_comb begin
@@ -325,20 +370,16 @@ module rob_640
                    (hd.funct3[1:0] == 2'd2 && hd.result[1:0] != 2'd0) ||
                    (hd.funct3[1:0] == 2'd3 && hd.result[2:0] != 3'd0);
         hd_mem   = hd.cls inside {C_LOAD, C_STORE, C_AMO};
-        hd_acc   = (hd.cls == C_IWALK) ? ACC_FETCH :
-                   (hd.cls == C_LOAD || (hd.cls == C_AMO && hd.inst[31:27] == AMO_LR)) ? ACC_LOAD : ACC_STORE;
-        hd_ep    = (hd.cls != C_IWALK && st_mprv && priv == PRV_M) ? st_mpp : priv;
-        hd_xlat  = (csr_satp[63:60] == 4'd8) && (hd_ep != PRV_M);
         hd_canon = hd_va[63:39] == {25{hd_va[38]}};
         hd_allow = tlb_hit_i && pte_allows(tlb_perm_i, hd_acc, hd_ep, st_sum, st_mxr);
         xl_ready = !hd_xlat || (hd_canon && hd_allow);
         xl_fault = hd_xlat && (!hd_canon || (tlb_hit_i && !hd_allow) || w_fault);
-        hd_pa    = hd_xlat ? {8'd0, tlb_ppn_i, hd_va[11:0]} : hd_va;
         hd_go    = (count != '0) && !irq_take && hd.done && !hd.exc &&
                    ((hd_mem && !hd_mis) || hd.cls == C_IWALK);
-        w_start  = hd_go && hd_xlat && hd_canon && !tlb_hit_i && !w_fault && !w_active;
+        w_start  = hd_go && hd_xlat && hd_canon && !tlb_hit_i && !w_fault && !w_afault && !w_active;
+        w_addr_bad = !(w_addr >= RAM_BASE && w_addr < RAM_BASE + RAM_BYTES) || !pm_ok_w;
 
-        dreq_o    = w_active || (hd_go && hd_mem && xl_ready);
+        dreq_o    = (w_active && !w_addr_bad) || (hd_go && hd_mem && xl_ready && pm_ok_hd);
         dwe_o     = !w_active && (hd.cls == C_STORE);
         damo_o    = !w_active && (hd.cls == C_AMO);
         damo_f5_o = hd.inst[31:27];
@@ -354,7 +395,7 @@ module rob_640
         w_bad     = !pte[0] || (!pte[1] && pte[2]) || (pte[63:54] != '0);
         w_misal   = (w_lvl == 2'd2 && pte[27:10] != '0) || (w_lvl == 2'd1 && pte[18:10] != '0);
         w_ok_leaf = !w_bad && w_leaf && !w_misal && pte_allows(pte[7:0], w_acc, w_ep, st_sum, st_mxr);
-        tlb_fill_o      = w_active && dready_i && w_ok_leaf;
+        tlb_fill_o      = w_active && !w_addr_bad && dready_i && w_ok_leaf;
         tlb_fill_va_o   = w_va;
         tlb_fill_lvl_o  = w_lvl;
         tlb_fill_ppn_o  = pte[53:10];
@@ -375,6 +416,7 @@ module rob_640
         do_sret       = 1'b0;
         trap_s        = 1'b0;
         satp_wr       = 1'b0;
+        pmp_wr        = 1'b0;
         sfence_o      = 1'b0;
         csr_we        = 1'b0;
         csr_addr      = '0;
@@ -429,6 +471,11 @@ module rob_640
                             end else if (xl_fault) begin
                                 trap       = 1'b1;
                                 trap_cause = (hd_acc == ACC_LOAD) ? 64'd13 : 64'd15;
+                                trap_epc   = e.pc;
+                                trap_tval  = e.result;
+                            end else if (hd_xlat && w_afault || (xl_ready && !pm_ok_hd)) begin
+                                trap       = 1'b1;                    // access fault
+                                trap_cause = (hd_acc == ACC_LOAD) ? 64'd5 : 64'd7;
                                 trap_epc   = e.pc;
                                 trap_tval  = e.result;
                             end else begin
@@ -488,6 +535,11 @@ module rob_640
                                     flush_o       = 1'b1;
                                     redirect_pc_o = e.pc + 64'd4;
                                 end
+                                if (wr && (a == 12'h3A0 || a == 12'h3A2 || (a >= 12'h3B0 && a <= 12'h3BF))) begin
+                                    pmp_wr        = 1'b1;           // PMP: refetch under the new rules
+                                    flush_o       = 1'b1;
+                                    redirect_pc_o = e.pc + 64'd4;
+                                end
                             end
                             stop = 1'b1;
                         end
@@ -495,6 +547,11 @@ module rob_640
                             if (xl_fault) begin
                                 trap       = 1'b1;
                                 trap_cause = 64'd12;
+                                trap_epc   = e.pc;
+                                trap_tval  = e.pc;
+                            end else if (hd_xlat && w_afault || (xl_ready && !pm_ok_hd)) begin
+                                trap       = 1'b1;                // instruction access fault
+                                trap_cause = 64'd1;
                                 trap_epc   = e.pc;
                                 trap_tval  = e.pc;
                             end else if (xl_ready) begin
@@ -625,6 +682,7 @@ module rob_640
             csr_mie      <= '0;
             w_active     <= 1'b0;
             w_fault      <= 1'b0;
+            w_afault     <= 1'b0;
             w_lvl        <= '0;
             w_acc        <= '0;
             w_ep         <= '0;
@@ -705,6 +763,10 @@ module rob_640
             if (flush_o) begin
                 w_active <= 1'b0;
                 w_fault  <= 1'b0;
+                w_afault <= 1'b0;
+            end else if (w_active && w_addr_bad) begin
+                w_active <= 1'b0;               // PTE outside RAM or denied by PMP
+                w_afault <= 1'b1;
             end else if (w_start) begin
                 w_active <= 1'b1;
                 w_lvl    <= 2'd2;
@@ -774,12 +836,20 @@ module rob_640
                     12'h144: csr_mip_sw   <= (csr_mip_sw & ~(csr_mideleg & 64'h2)) | (csr_wval & csr_mideleg & 64'h2);
                     12'h180: if (csr_wval[63:60] == 4'd0 || csr_wval[63:60] == 4'd8)
                                  csr_satp <= {csr_wval[63:60], 16'd0, csr_wval[43:0]};
-                    12'h3A0: csr_pmpcfg0  <= csr_wval;
-                    12'h3A2: csr_pmpcfg2  <= csr_wval;
+                    12'h3A0: for (int k = 0; k < 8; k++)     // locked entries ignore writes
+                                 if (!csr_pmpcfg0[k*8 + 7]) csr_pmpcfg0[k*8 +: 8] <= csr_wval[k*8 +: 8];
+                    12'h3A2: for (int k = 0; k < 8; k++)
+                                 if (!csr_pmpcfg2[k*8 + 7]) csr_pmpcfg2[k*8 +: 8] <= csr_wval[k*8 +: 8];
                     12'hB00: csr_mcycle   <= csr_wval;
                     12'hB02: csr_minstret <= csr_wval;
-                    default: if (csr_addr >= 12'h3B0 && csr_addr <= 12'h3BF)
-                                 csr_pmpaddr[csr_addr[3:0]] <= csr_wval[53:0];
+                    default: if (csr_addr >= 12'h3B0 && csr_addr <= 12'h3BF) begin
+                                 logic [7:0] cur, nxt;
+                                 cur = pmp_cfg_o[csr_addr[3:0]*8 +: 8];
+                                 nxt = (csr_addr[3:0] == 4'd15) ? 8'd0 : pmp_cfg_o[(csr_addr[3:0]+1)*8 +: 8];
+                                 // locked, or the top of a locked TOR region above
+                                 if (!cur[7] && !(nxt[7] && nxt[4:3] == 2'd1))
+                                     csr_pmpaddr[csr_addr[3:0]] <= csr_wval[53:0];
+                             end
                 endcase
             end
             if (do_mret) begin
