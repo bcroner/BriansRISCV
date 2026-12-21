@@ -48,7 +48,7 @@ module riscv_soc_tile
     logic [4:0]      damo_f5;
     logic [XLEN-1:0] daddr, dwdata, drdata;
     logic [1:0]      dsize;
-    logic            branch_flush;
+    logic            branch_flush, imem2_req;
     logic [XLEN-1:0] recover_pc;
 
     riscv_mclass_top #(.RAM_BASE(RAM_BASE), .RAM_BYTES(RAM_BYTES)) u_core (
@@ -57,8 +57,12 @@ module riscv_soc_tile
         .hart_id_i     (64'(CORE_HART_ID)),
         .imem_addr_o   (imem_addr_o),
         .imem_rdata_i  (imem_rdata_i),
+        .imem_ready_i  (1'b1),                         // flat memory: always present
+        .imem_words_i  ($clog2(DECODE_WIDTH+2)'(DECODE_WIDTH + 1)),
         .imem2_addr_o  (imem2_addr_o),
         .imem2_rdata_i (imem2_rdata_i),
+        .imem2_req_o   (imem2_req),
+        .imem2_ready_i (1'b1),
         .dreq_o        (dreq),
         .dwe_o         (dwe),
         .daddr_o       (daddr),
@@ -110,6 +114,6 @@ module riscv_soc_tile
     );
 
     // Telemetry only
-    wire unused_ok = &{1'b0, branch_flush, recover_pc};
+    wire unused_ok = &{1'b0, branch_flush, recover_pc, imem2_req};
 
 endmodule : riscv_soc_tile

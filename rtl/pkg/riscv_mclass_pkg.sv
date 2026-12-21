@@ -41,7 +41,11 @@ package riscv_mclass_pkg;
     localparam int unsigned PHYS_REG_BITS = $clog2(PHYS_INT_REGS);
     localparam int unsigned ROB_IDX_BITS  = $clog2(ROB_ENTRIES);
     localparam int unsigned GHIST_LEN     = 160;  // global branch history (TAGE)
+`ifdef BRV_RESET_PC
+    localparam logic [XLEN-1:0] RESET_PC  = `BRV_RESET_PC;   // e.g. a boot ROM (BriansChip)
+`else
     localparam logic [XLEN-1:0] RESET_PC  = 64'h0000_0000_8000_0000;
+`endif
 
     // Uop classes. Classes from C_LOAD upward retire alone at the ROB head.
     typedef enum logic [4:0] {

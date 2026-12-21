@@ -16,10 +16,15 @@ module riscv_mclass_top
     // Instruction ports: DECODE_WIDTH + 1 words starting at imem_addr_o (word
     // aligned), and one word at imem2_addr_o (the upper half of a 32-bit
     // instruction that crosses a page)
+    // (an instruction cache says which words are present, see fetch_10wide)
     output logic [XLEN-1:0]         imem_addr_o,
     input  logic [31:0]             imem_rdata_i   [DECODE_WIDTH+1],
+    input  logic                    imem_ready_i,
+    input  logic [$clog2(DECODE_WIDTH+2)-1:0] imem_words_i,
     output logic [XLEN-1:0]         imem2_addr_o,
     input  logic [31:0]             imem2_rdata_i,
+    output logic                    imem2_req_o,
+    input  logic                    imem2_ready_i,
 
     // Data port (to the L1 data cache)
     output logic                    dreq_o,
@@ -231,8 +236,12 @@ module riscv_mclass_top
         .fetch_one_i    (fetch_one),
         .imem_addr_o    (imem_addr_o),
         .imem_rdata_i   (imem_rdata_i),
+        .imem_ready_i   (imem_ready_i),
+        .imem_words_i   (imem_words_i),
         .imem2_addr_o   (imem2_addr_o),
         .imem2_rdata_i  (imem2_rdata_i),
+        .imem2_req_o    (imem2_req_o),
+        .imem2_ready_i  (imem2_ready_i),
         .first_is32_o   (first_is32),
         .bp_pc_o        (bp_pc),
         .bp_taken_i     (bp_taken),

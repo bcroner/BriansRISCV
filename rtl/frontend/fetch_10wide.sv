@@ -11,6 +11,13 @@
 // second instruction port (imem2), translated separately. When translation or
 // PMP does not allow pc (or that upper half), fetch sends a single C_IWALK
 // marker carrying the address that failed and waits for the ROB to redirect.
+//
+// The instruction memory may be a cache: imem_ready_i says the words at
+// imem_addr_o are present and imem_words_i how many (1..DECODE_WIDTH+1, e.g.
+// up to the end of a cache line); instructions beyond them wait for the next
+// bundle. The upper half of a first instruction that lies past them comes
+// from imem2 (imem2_req_o asks for it, imem2_ready_i says it is present).
+// When a word that is needed is not present, fetch waits.
 /* verilator lint_off UNUSEDSIGNAL */
 module fetch_10wide
     import riscv_mclass_pkg::*;
@@ -35,8 +42,12 @@ module fetch_10wide
     // and one word at imem2_addr_o for a 32-bit instruction that crosses a page
     output logic [XLEN-1:0]         imem_addr_o,
     input  logic [31:0]             imem_rdata_i    [DECODE_WIDTH+1],
+    input  logic                    imem_ready_i,
+    input  logic [$clog2(DECODE_WIDTH+2)-1:0] imem_words_i,
     output logic [XLEN-1:0]         imem2_addr_o,
     input  logic [31:0]             imem2_rdata_i,
+    output logic                    imem2_req_o,
+    input  logic                    imem2_ready_i,
     output logic                    first_is32_o,    // the instruction at pc is 32 bits
 
     // Branch predictor
@@ -94,6 +105,9 @@ module fetch_10wide
         stop = 1'b0;
         s_end = pc;
         first_is32_o = hw[p][1:0] == 2'b11;
+        // the first instruction's upper half comes from imem2 when it crosses
+        // a page or lies past the words the instruction memory supplied
+        imem2_req_o  = first_is32_o && (pc[11:1] == 11'h7FF || p + 1 >= 2 * int'(imem_words_i));
         for (int i = 0; i < DECODE_WIDTH; i++) begin
             logic [15:0]     lo, up;
             logic [XLEN-1:0] ipc;
@@ -103,7 +117,7 @@ module fetch_10wide
             ipc  = pc + {31'd0, off, 1'b0};
             lo   = hw[p];
             is32 = lo[1:0] == 2'b11;
-            up   = (i == 0 && pc[11:1] == 11'h7FF) ? imem2_rdata_i[15:0] : hw[p + 1];
+            up   = (i == 0 && imem2_req_o) ? imem2_rdata_i[15:0] : hw[p + 1];
             s_ok[i]   = 1'b0;
             s_pc[i]   = ipc;
             s_isc[i]  = !is32;
@@ -112,6 +126,7 @@ module fetch_10wide
             if (!stop && i != 0 &&
                 (ipc[63:12] != pc[63:12] ||                         // next page
                  (is32 && ipc[11:1] == 11'h7FF) ||                  // would cross into it
+                 p + (is32 ? 1 : 0) >= 2 * int'(imem_words_i) ||    // past the supplied words
                  fetch_one_i)) stop = 1'b1;
             if (!stop) begin
                 s_ok[i] = 1'b1;
@@ -145,6 +160,10 @@ module fetch_10wide
     logic                    first_ok;
 
     assign first_ok = fetch_ok_i && (!first_is32_o || fetch_ok2_i);
+
+    // a needed instruction word is not present yet (cache miss): fetch nothing
+    logic imem_wait;
+    assign imem_wait = fetch_ok_i && (!imem_ready_i || (imem2_req_o && fetch_ok2_i && !imem2_ready_i));
 
     always_comb begin
         b_valid       = '0;
@@ -198,7 +217,7 @@ module fetch_10wide
                 if (ctl_found) next_pc = b_npc[i];
             end
         end
-        if (iw_stall) begin
+        if (iw_stall || imem_wait) begin
             b_valid       = '0;
             next_pc       = pc;
             ctl_is_branch = 1'b0;
@@ -245,7 +264,7 @@ module fetch_10wide
         end else if (load) begin
             logic [2:0] sp;
             logic       mk;
-            mk               = !iw_stall && !first_ok;
+            mk               = !iw_stall && !imem_wait && !first_ok;
             pc              <= next_pc;
             fb_valid_o      <= b_valid;
             fb_pred_taken_o <= b_taken;
