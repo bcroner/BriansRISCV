@@ -35,6 +35,7 @@ static void report(const std::string& name, const RunResult& r) {
 
 int main(int argc, char** argv) {
     std::vector<std::string> elfs;
+    std::vector<std::pair<std::string, uint64_t>> bins;   // +bin=file@addr, loaded together
     long long seed = -1;
     unsigned count = 1, items = 300;
     uint64_t max_cycles = 2000000;
@@ -43,6 +44,12 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a.rfind("+elf=", 0) == 0) elfs.push_back(a.substr(5));
+        else if (a.rfind("+bin=", 0) == 0) {
+            std::string v = a.substr(5);
+            size_t at = v.rfind('@');
+            if (at == std::string::npos) { printf("+bin needs file@address\n"); return 2; }
+            bins.push_back({v.substr(0, at), std::stoull(v.substr(at + 1), nullptr, 0)});
+        }
         else if (a.rfind("+random=", 0) == 0) seed = std::stoll(a.substr(8));
         else if (a.rfind("+count=", 0) == 0) count = unsigned(std::stoul(a.substr(7)));
         else if (a.rfind("+items=", 0) == 0) items = unsigned(std::stoul(a.substr(7)));
@@ -51,7 +58,20 @@ int main(int argc, char** argv) {
         else if (a.rfind("+traps=", 0) == 0) trace_traps = unsigned(std::stoul(a.substr(7)));
         else if (a.rfind("+commits=", 0) == 0) trace_commits = unsigned(std::stoul(a.substr(9)));
     }
-    if (elfs.empty() && seed < 0) seed = 1;
+    if (elfs.empty() && bins.empty() && seed < 0) seed = 1;
+
+    if (!bins.empty()) {
+        Harness H(BRV_NUM_CORES);
+        H.verbose = verbose;
+        H.trace_traps = trace_traps;
+        H.trace_commits = trace_commits;
+        for (auto& b : bins)
+            if (!H.load_bin(b.first, b.second)) { printf("cannot load %s\n", b.first.c_str()); return 2; }
+        RunResult r = run_image(H, 0, max_cycles);
+        report(bins[0].first.substr(bins[0].first.find_last_of('/') + 1), r);
+        if (!r.uart.empty() && !verbose) printf("    uart: %s\n", r.uart.c_str());
+        return r.pass ? 0 : 1;
+    }
 
     unsigned failures = 0, runs = 0;
     uint64_t total_cycles = 0, total_retired = 0;

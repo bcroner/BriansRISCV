@@ -177,13 +177,26 @@ public:
         v = (v & ~(0xFFFFFFFFULL << sh)) | (uint64_t(w) << sh);
         mem.write(a, 4, w);
     }
-    void add_bytes(uint64_t a, const uint8_t* p, size_t n) {
+    bool add_bytes(uint64_t a, const uint8_t* p, size_t n) {
+        if (!mem.in_ram(a, unsigned(n ? 1 : 0)) || (n && !mem.in_ram(a + n - 1, 1))) {
+            fprintf(stderr, "image bytes %016" PRIx64 "+%zx are outside RAM\n", a, n);
+            return false;
+        }
         for (size_t i = 0; i < n; ++i) {
             uint64_t d = (a + i) & ~7ULL;
             unsigned sh = unsigned((a + i) & 7) * 8;
             image[d] = (image[d] & ~(0xFFULL << sh)) | (uint64_t(p[i]) << sh);
             mem.write(a + i, 1, p[i]);
         }
+        return true;
+    }
+
+    // A flat binary at a physical address (e.g. OpenSBI's fw_*.bin, a kernel Image).
+    bool load_bin(const std::string& path, uint64_t addr) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return false;
+        std::vector<uint8_t> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        return add_bytes(addr, b.data(), b.size());
     }
 
     // Minimal ELF64 loader: PT_LOAD segments and the "tohost" symbol.
@@ -203,7 +216,7 @@ public:
             size_t ph = size_t(phoff) + 56 * i;
             if (rd(ph, 4) != 1) continue;
             uint64_t off = rd(ph + 8, 8), paddr = rd(ph + 24, 8), filesz = rd(ph + 32, 8);
-            add_bytes(paddr, &b.at(size_t(off)), size_t(filesz));
+            if (!add_bytes(paddr, &b.at(size_t(off)), size_t(filesz))) return false;
         }
         tohost = 0;
         for (unsigned i = 0; i < shnum; ++i) {

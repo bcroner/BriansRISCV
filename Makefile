@@ -28,7 +28,20 @@ ISA_SKIP := rv64mi-p-breakpoint rv64ui-p-ma_data rv64ui-v-ma_data
 
 SIM := obj_dir/Vriscv_quad_cluster
 
-.PHONY: lint build random isa sw test dtb fw clean
+.PHONY: lint build random isa sw test dtb fw clean boot-sim
+
+# Simulator for booting OpenSBI / Linux: BOOT_HARTS harts, BOOT_RAM_MB of RAM.
+BOOT_HARTS  ?= 1
+BOOT_RAM_MB ?= 64
+BOOT_SIM    := obj_boot/Vriscv_quad_cluster
+
+$(BOOT_SIM): $(RTL) tb/*.cpp tb/*.hpp
+	verilator -O3 --cc --exe --build -j $(JOBS) -Wno-fatal -Wno-lint -Wno-style --Mdir obj_boot \
+	  +define+BRV_TRACE +define+BRV_NUM_CORES=$(BOOT_HARTS) +define+BRV_RAM_MB=$(BOOT_RAM_MB) $(VFLAGS) \
+	  --top-module riscv_quad_cluster $(RTL) tb/tb_quad_cluster.cpp \
+	  -CFLAGS "-O2 -std=c++17 -I$(CURDIR)/tb -DBRV_NUM_CORES=$(BOOT_HARTS) -DBRV_RAM_MB=$(BOOT_RAM_MB)"
+
+boot-sim: $(BOOT_SIM)
 
 lint:
 	verilator --lint-only -Wall $(VFLAGS) --top-module riscv_quad_cluster $(RTL)
@@ -78,4 +91,4 @@ fw:
 	$(RVGCC) -march=rv64im_zicsr -mabi=lp64 -O2 -Wall -c firmware/opensbi_brians_platform.c -o build/opensbi_brians_platform.o
 
 clean:
-	rm -rf obj_dir build
+	rm -rf obj_dir obj_boot build
