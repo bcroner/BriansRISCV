@@ -5,7 +5,10 @@
 # handler checks both against a table, then resumes at the next step. The
 # test passes through the finisher when the last expected trap has been seen.
 #
-#   0x8000_0000  1 MB  RWX       code and data
+#   0x8001_0000  32 B  R-X       straight-line code that falls through into...
+#   0x8001_0020  32 B  R--       ...code that must not run (fetch bundles that
+#                                straddle the two are fetched one word at a time)
+#   0x8000_0000  1 MB  RWX       code and data (lower priority than the above)
 #   0x8010_0000  4 KB  R         read-only page
 #   0x8010_1000  4 KB  ---       no access from S/U (M unlocked: allowed)
 #   0x8010_3000  4 KB  --- L     locked: no access even from M
@@ -22,17 +25,21 @@ _start:
     la    t0, trap
     csrw  mtvec, t0
 
-    li    t0, (0x80000000 >> 2) | (0x100000 / 8 - 1)
+    li    t0, (0x80010000 >> 2) | (32 / 8 - 1)
     csrw  pmpaddr0, t0
-    li    t0, (0x80100000 >> 2) | (0x1000 / 8 - 1)
+    li    t0, (0x80010020 >> 2) | (32 / 8 - 1)
     csrw  pmpaddr1, t0
-    li    t0, (0x80101000 >> 2) | (0x1000 / 8 - 1)
+    li    t0, (0x80000000 >> 2) | (0x100000 / 8 - 1)
     csrw  pmpaddr2, t0
-    li    t0, (0x80000000 / 8 - 1)
+    li    t0, (0x80100000 >> 2) | (0x1000 / 8 - 1)
     csrw  pmpaddr3, t0
-    li    t0, (0x80103000 >> 2) | (0x1000 / 8 - 1)
+    li    t0, (0x80101000 >> 2) | (0x1000 / 8 - 1)
     csrw  pmpaddr4, t0
-    li    t0, (NAPOT | 7) | ((NAPOT | 1) << 8) | (NAPOT << 16) | ((NAPOT | 3) << 24) | ((0x80 | NAPOT) << 32)
+    li    t0, (0x80000000 / 8 - 1)
+    csrw  pmpaddr5, t0
+    li    t0, (0x80103000 >> 2) | (0x1000 / 8 - 1)
+    csrw  pmpaddr6, t0
+    li    t0, (NAPOT | 5) | ((NAPOT | 1) << 8) | ((NAPOT | 7) << 16) | ((NAPOT | 1) << 24) | (NAPOT << 32) | ((NAPOT | 3) << 40) | ((0x80 | NAPOT) << 48)
     csrw  pmpcfg0, t0
 
     # ---- M mode
@@ -41,9 +48,9 @@ _start:
     li    a0, 0x80103000
     ld    a1, 0(a0)                 # trap 0: load access fault (locked entry)
 m_after:
-    csrr  t1, pmpaddr4              # locked: writes are ignored
-    csrw  pmpaddr4, zero
-    csrr  t2, pmpaddr4
+    csrr  t1, pmpaddr6              # locked: writes are ignored
+    csrw  pmpaddr6, zero
+    csrr  t2, pmpaddr6
     bne   t1, t2, fail
     li    t0, 0x1800                # MPP = S
     csrc  mstatus, t0
@@ -70,8 +77,13 @@ s3:
 s3_next:
     nop                             # trap 4: fetching it walks a PTE outside RAM
 s4:
-    li    a0, 0x80000000
-    ecall                           # trap 5: ecall from S, ends the test
+    li    a0, 0
+    li    t0, 0x80010000
+    jr    t0                        # trap 5: falls off the end of the R-X region
+x_check:
+    li    t0, 7                     # exactly the 7 instructions before the boundary ran
+    bne   a0, t0, fail
+    ecall                           # trap 6: ecall from S, ends the test
 
     # ---- trap handler: check mcause and mtval, resume at the next step
 trap:
@@ -114,6 +126,17 @@ park:
     wfi
     j     park
 
+    .balign 0x10000                 # 0x8001_0000
+xcode:
+    .rept 7
+    addi  a0, a0, 1
+    .endr
+    nop
+xdenied:                            # 0x8001_0020: readable, not executable
+    .rept 8
+    addi  a0, a0, 100
+    .endr
+
     .section .data
     .balign 8
 stage:
@@ -124,4 +147,5 @@ table:          # mcause, mtval, resume pc, unused
     .dword 5,  0x80101000, s2, 0
     .dword 1,  0x80101000, s3, 0
     .dword 1,  s3_next, s4, 0
+    .dword 1,  xdenied, x_check, 0
     .dword 9,  0, pass, 0
