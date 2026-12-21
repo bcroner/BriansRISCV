@@ -6,6 +6,7 @@ Taking standard RV64GC + RVV 1.0 and pushing the microarchitecture past Apple Si
 The goal above is the destination. What works today, and is checked on every push:
 
 - **Boots Linux with a standard userspace.** OpenSBI 1.6, Linux 6.12 and a BusyBox shell built against glibc for RV64GC run in simulation; awk computes pi, e and a series in double precision with results identical to an x86 host. 65 million cycles from reset, every retired instruction checked against the reference simulator ([boot log](docs/linux-busybox-boot.log)).
+- **SMP Linux on all four harts:** the same kernel brings up 4 CPUs; timer interrupts on every hart, inter-processor interrupts through the CLINT, the UART through the PLIC; 305 million instructions checked across the four harts ([boot log](docs/linux-smp-boot.log)).
 - **Core:** superscalar out-of-order RV64IMAFDC (RV64GC) + Zicsr + Zifencei, machine, supervisor and user modes, Sv39 virtual memory, with precise traps and interrupts.
   - 10-wide fetch, decode, rename and retire, with LUI+ADDI macro-op fusion. Fetch parses 16-bit parcels and expands compressed instructions; a 32-bit instruction may cross a page.
   - TAGE branch predictor plus a return-address stack.
@@ -45,9 +46,9 @@ Also needs `gcc-riscv64-linux-gnu` with its static glibc (`libc6-dev-riscv64-cro
 
 ```
 sw/linux/build.sh                 # BusyBox initramfs, kernel (sw/linux/brians_defconfig), OpenSBI fw_payload.bin
-make boot-sim                     # 1 hart, 64 MB (BOOT_HARTS, BOOT_RAM_MB)
-obj_boot/Vriscv_quad_cluster +bin=build/linux/fw_payload.bin@0x80000000 +maxcycles=900000000 +verbose \
+make boot-sim                     # 1 hart, 64 MB (BOOT_HARTS, BOOT_RAM_MB); builds obj_boot1/
+obj_boot1/Vriscv_quad_cluster +bin=build/linux/fw_payload.bin@0x80000000 +maxcycles=900000000 +verbose \
     '+input_after= # ' '+input=uname -a\ncat /proc/cpuinfo\n'
 ```
 
-The device tree comes from `dts/make_dts.py` (any number of harts, any RAM size). `+input` types into the UART once `+input_after` has appeared on the console; `+exit_on=TEXT` ends the run when the console prints TEXT. The simulator runs at about 115,000 cycles per second, so the boot to the BusyBox prompt takes about seven minutes. `MINIMAL=1 sw/linux/build.sh` builds the freestanding `sw/linux/init.c` instead.
+The device tree comes from `dts/make_dts.py` (any number of harts, any RAM size). `+input` types into the UART once `+input_after` has appeared on the console; `+exit_on=TEXT` ends the run when the console prints TEXT. The simulator runs at about 115,000 cycles per second, so the boot to the BusyBox prompt takes about seven minutes. For four harts: `HARTS=4 sw/linux/build.sh`, `make boot-sim BOOT_HARTS=4`, and `obj_boot4/...`; with four harts checked in lockstep the simulator runs about 14,000 cycles per second, so that boot takes about 75 minutes. `MINIMAL=1 sw/linux/build.sh` builds the freestanding `sw/linux/init.c` instead.

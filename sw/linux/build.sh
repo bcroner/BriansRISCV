@@ -3,6 +3,7 @@
 #
 #   sw/linux/build.sh [WORKDIR]       (default: build/linux)
 #   MINIMAL=1 sw/linux/build.sh        the freestanding sw/linux/init.c instead of BusyBox
+#   HARTS=4 sw/linux/build.sh          device tree for 4 harts (run with make boot-sim BOOT_HARTS=4)
 #   make boot-sim
 #   obj_boot/Vriscv_quad_cluster +bin=WORKDIR/fw_payload.bin@0x80000000 \
 #       +maxcycles=900000000 +verbose '+input_after= # ' '+input=uname -a\n'
@@ -30,9 +31,10 @@ else
     sh "$ROOT/sw/linux/mkinitramfs.sh" "$W/busybox/busybox" "$ROOT/sw/linux/init.sh" > "$W/initramfs.list"
 fi
 
-# device tree: 1 hart, 64 MB, matching make boot-sim
-python3 "$ROOT/dts/make_dts.py" --harts 1 --ram-mb 64 > "$W/brians1.dts"
-dtc -I dts -O dtb -o "$W/brians1.dtb" "$W/brians1.dts"
+# device tree: HARTS harts (default 1), 64 MB, matching make boot-sim BOOT_HARTS=...
+H=${HARTS:-1}
+python3 "$ROOT/dts/make_dts.py" --harts "$H" --ram-mb 64 > "$W/brians$H.dts"
+dtc -I dts -O dtb -o "$W/brians$H.dtb" "$W/brians$H.dts"
 
 # kernel
 [ -d "$W/linux" ] || git clone --depth 1 --branch v6.12 https://github.com/torvalds/linux "$W/linux"
@@ -46,6 +48,6 @@ make -C "$W/linux" O="$W/kbuild" ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- -j"
 [ -d "$W/opensbi" ] || git clone --depth 1 --branch v1.6 https://github.com/riscv-software-src/opensbi "$W/opensbi"
 make -C "$W/opensbi" -j"$J" PLATFORM=generic CROSS_COMPILE=riscv64-linux-gnu- \
     PLATFORM_RISCV_ISA=rv64imafdc_zicsr_zifencei PLATFORM_RISCV_ABI=lp64 \
-    FW_FDT_PATH="$W/brians1.dtb" FW_PAYLOAD=y FW_PAYLOAD_PATH="$W/kbuild/arch/riscv/boot/Image" O="$W/sbi"
+    FW_FDT_PATH="$W/brians$H.dtb" FW_PAYLOAD=y FW_PAYLOAD_PATH="$W/kbuild/arch/riscv/boot/Image" O="$W/sbi"
 cp "$W/sbi/platform/generic/firmware/fw_payload.bin" "$W/fw_payload.bin"
 echo "built $W/fw_payload.bin"

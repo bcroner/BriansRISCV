@@ -11,6 +11,7 @@ On the `linux-boot` branch, step by step, each checked by the official riscv-tes
 - **Bug found by the boot:** read-modify-writes of mip took SEIP from the PLIC line and latched it into the software SEIP bit, so one UART interrupt became a permanent interrupt storm. RMW of mip now uses only the software bit (regression in `sw/irq_test.S`).
 - OpenSBI 1.6 and Linux 6.12 boot to a userspace shell (`sw/linux/`, `docs/linux-boot.log`).
 - **F and D extensions** (`rtl/backend/fpu.sv`), checked against Berkeley SoftFloat in the ISS and stand-alone (`make fpu-test`); rv64uf/rv64ud pass.
+- **SMP:** the kernel is built with SMP (4 CPUs); with a 4-hart device tree and simulator, Linux brings up all four harts (`docs/linux-smp-boot.log`).
 - **Standard userspace:** the kernel now has FPU support and the initramfs holds BusyBox built against glibc for RV64GC; awk's pi, e and series results match an x86 host (`docs/linux-busybox-boot.log`).
 
 # Changes (18 December 2026)
