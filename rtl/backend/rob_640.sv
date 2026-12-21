@@ -2,7 +2,9 @@
 //
 // Holds every in-flight uop in program order and retires up to DECODE_WIDTH
 // completed uops per cycle. It also owns the machine-mode CSRs and takes
-// traps, so exceptions and interrupts are precise.
+// traps, so exceptions and interrupts are precise. Machine, supervisor and
+// user modes are implemented (M/S/U), with trap delegation (medeleg,
+// mideleg) and the supervisor CSR set.
 //
 // Loads, stores, CSR accesses and system instructions retire alone at the
 // head: a load or store is performed through the data port when it reaches
@@ -65,7 +67,16 @@ module rob_640
     input  logic                     irq_msip_i,
     input  logic                     irq_mtip_i,
     input  logic                     irq_meip_i,
+    input  logic                     irq_seip_i,
+    input  logic [63:0]              mtime_i,        // for the time CSR
 
+    output logic [1:0]               priv_o,         // current privilege (0 U, 1 S, 3 M)
+    output logic                     sfence_o,       // SFENCE.VMA retired this cycle
+    output logic [63:0]              satp_o,
+    output logic                     mprv_o,
+    output logic [1:0]               mpp_o,
+    output logic                     sum_o,
+    output logic                     mxr_o,
     output logic [63:0]              minstret_o
 );
 
@@ -104,11 +115,46 @@ module rob_640
     logic [ROB_IDX_BITS:0]   count;
 
     // CSR state
-    logic        st_mie, st_mpie;
+    localparam logic [1:0] PRV_U = 2'd0, PRV_S = 2'd1, PRV_M = 2'd3;
+    logic [1:0]  priv;
+    logic        st_sie, st_mie, st_spie, st_mpie, st_spp, st_mprv, st_sum, st_mxr, st_tvm, st_tw, st_tsr;
+    logic [1:0]  st_mpp;
     logic [63:0] csr_mie, csr_mtvec, csr_mscratch, csr_mepc, csr_mcause, csr_mtval;
+    logic [63:0] csr_stvec, csr_sscratch, csr_sepc, csr_scause, csr_stval, csr_satp;
+    logic [63:0] csr_medeleg, csr_mideleg, csr_mip_sw;
+    logic [31:0] csr_mcounteren, csr_scounteren;
+    logic        csr_menvcfg_fiom, csr_senvcfg_fiom;
+    logic [63:0] csr_pmpcfg0, csr_pmpcfg2;
+    logic [53:0] csr_pmpaddr [16];
     logic [63:0] csr_mcycle, csr_minstret;
 
-    localparam logic [63:0] MISA = (64'd2 << 62) | (64'd1 << 0) | (64'd1 << 8) | (64'd1 << 12);  // RV64IMA
+    // RV64IMASU
+    localparam logic [63:0] MISA = (64'd2 << 62) | (64'd1 << 0) | (64'd1 << 8) | (64'd1 << 12) |
+                                   (64'd1 << 18) | (64'd1 << 20);
+    localparam logic [63:0] MEDELEG_MASK = 64'hB3FF;   // all but ecall-from-M and reserved codes
+    localparam logic [63:0] MIDELEG_MASK = 64'h222;    // SSI, STI, SEI
+    localparam logic [63:0] MIE_MASK     = 64'hAAA;
+    localparam logic [63:0] MIP_SW_MASK  = 64'h222;    // SSIP, STIP, SEIP writable by M
+
+    assign priv_o = priv;
+    assign satp_o = csr_satp;
+    assign mprv_o = st_mprv;
+    assign mpp_o  = st_mpp;
+    assign sum_o  = st_sum;
+    assign mxr_o  = st_mxr;
+
+    logic [63:0] mip_val;
+    assign mip_val = csr_mip_sw | (64'(irq_seip_i) << 9) | (64'(irq_meip_i) << 11) |
+                     (64'(irq_mtip_i) << 7) | (64'(irq_msip_i) << 3);
+
+    function automatic logic [63:0] mstatus_val();
+        return (64'd2 << 34) | (64'd2 << 32) | (64'(st_tsr) << 22) | (64'(st_tw) << 21) |
+               (64'(st_tvm) << 20) | (64'(st_mxr) << 19) | (64'(st_sum) << 18) | (64'(st_mprv) << 17) |
+               (64'(st_mpp) << 11) | (64'(st_spp) << 8) | (64'(st_mpie) << 7) | (64'(st_spie) << 5) |
+               (64'(st_mie) << 3) | (64'(st_sie) << 1);
+    endfunction
+
+    localparam logic [63:0] SSTATUS_MASK = 64'h0000_0003_000C_0122;  // UXL, MXR, SUM, SPP, SPIE, SIE
 
     function automatic logic [ROB_IDX_BITS-1:0] rob_add(input logic [ROB_IDX_BITS-1:0] p, input int unsigned n);
         int unsigned s;
@@ -131,9 +177,14 @@ module rob_640
 
     // ---------------- CSR access ----------------
     function automatic logic csr_exists(input logic [11:0] a);
-        return a inside {12'h300, 12'h301, 12'h304, 12'h305, 12'h340, 12'h341, 12'h342,
-                         12'h343, 12'h344, 12'hB00, 12'hB02, 12'hC00, 12'hC02,
+        return a inside {12'h300, 12'h301, 12'h302, 12'h303, 12'h304, 12'h305, 12'h306, 12'h30A,
+                         12'h340, 12'h341, 12'h342, 12'h343, 12'h344,
+                         12'h100, 12'h104, 12'h105, 12'h106, 12'h10A,
+                         12'h140, 12'h141, 12'h142, 12'h143, 12'h144, 12'h180,
+                         12'h3A0, 12'h3A2,
+                         12'hB00, 12'hB02, 12'hC00, 12'hC01, 12'hC02,
                          12'hF11, 12'hF12, 12'hF13, 12'hF14, 12'hF15}
+            || (a >= 12'h3B0 && a <= 12'h3BF)   // pmpaddr0..15
             || (a >= 12'hB03 && a <= 12'hB1F)   // mhpmcounter3..31 (read zero)
             || (a >= 12'hC03 && a <= 12'hC1F)   // hpmcounter3..31
             || (a >= 12'h323 && a <= 12'h33F);  // mhpmevent3..31
@@ -141,20 +192,54 @@ module rob_640
 
     function automatic logic [63:0] csr_rd(input logic [11:0] a);
         case (a)
-            12'h300: return (64'd3 << 11) | (64'(st_mpie) << 7) | (64'(st_mie) << 3);
+            12'h300: return mstatus_val();
             12'h301: return MISA;
+            12'h302: return csr_medeleg;
+            12'h303: return csr_mideleg;
             12'h304: return csr_mie;
             12'h305: return csr_mtvec;
+            12'h306: return 64'(csr_mcounteren);
+            12'h30A: return 64'(csr_menvcfg_fiom);
             12'h340: return csr_mscratch;
             12'h341: return csr_mepc;
             12'h342: return csr_mcause;
             12'h343: return csr_mtval;
-            12'h344: return (64'(irq_meip_i) << 11) | (64'(irq_mtip_i) << 7) | (64'(irq_msip_i) << 3);
+            12'h344: return mip_val;
+            12'h100: return mstatus_val() & SSTATUS_MASK;
+            12'h104: return csr_mie & csr_mideleg;
+            12'h105: return csr_stvec;
+            12'h106: return 64'(csr_scounteren);
+            12'h10A: return 64'(csr_senvcfg_fiom);
+            12'h140: return csr_sscratch;
+            12'h141: return csr_sepc;
+            12'h142: return csr_scause;
+            12'h143: return csr_stval;
+            12'h144: return mip_val & csr_mideleg;
+            12'h180: return csr_satp;
+            12'h3A0: return csr_pmpcfg0;
+            12'h3A2: return csr_pmpcfg2;
             12'hB00, 12'hC00: return csr_mcycle;
+            12'hC01: return mtime_i;
             12'hB02, 12'hC02: return csr_minstret;
             12'hF14: return hart_id_i;
-            default: return 64'd0;
+            default: begin
+                if (a >= 12'h3B0 && a <= 12'h3BF) return {10'd0, csr_pmpaddr[a[3:0]]};
+                return 64'd0;
+            end
         endcase
+    endfunction
+
+    // Can the current privilege access CSR a (write: whether it is written)?
+    function automatic logic csr_ok(input logic [11:0] a, input logic wr);
+        if (!csr_exists(a)) return 1'b0;
+        if (priv < a[9:8]) return 1'b0;                       // too little privilege
+        if (wr && a[11:10] == 2'b11) return 1'b0;             // read-only
+        if (a == 12'h180 && priv == PRV_S && st_tvm) return 1'b0;
+        if (a >= 12'hC00 && a <= 12'hC1F) begin               // user counters
+            if (priv != PRV_M && !csr_mcounteren[a[4:0]]) return 1'b0;
+            if (priv == PRV_U && !csr_scounteren[a[4:0]]) return 1'b0;
+        end
+        return 1'b1;
     endfunction
 
     // ---------------- retirement (combinational plan) ----------------
@@ -163,7 +248,7 @@ module rob_640
     logic            trap;
     logic            trap_irq;
     logic [63:0]     trap_cause, trap_epc, trap_tval;
-    logic            do_mret;
+    logic            do_mret, do_sret, trap_s;
     logic            csr_we;
     logic [11:0]     csr_addr;
     logic [63:0]     csr_wval;
@@ -171,15 +256,31 @@ module rob_640
     logic [XLEN-1:0] cm_value [DECODE_WIDTH];   // rd value per retired slot (trace)
 
     // ---------------- data-port request (depends only on the head entry) ----------------
-    logic [2:0]  irq_pend;
     logic        irq_take;
+    logic [63:0] irq_code;
     rob_entry_t  hd;
     logic        hd_mis;
 
     always_comb begin
         hd       = rob[head];
-        irq_pend = {irq_meip_i & csr_mie[11], irq_msip_i & csr_mie[3], irq_mtip_i & csr_mie[7]};
-        irq_take = (count != '0) && st_mie && (irq_pend != 3'b000);
+        begin
+            logic [63:0] pend, m_en, s_en;
+            pend = mip_val & csr_mie;
+            m_en = pend & ~csr_mideleg & {64{priv != PRV_M || st_mie}};
+            s_en = pend &  csr_mideleg & {64{priv == PRV_U || (priv == PRV_S && st_sie)}};
+            // priority MEI, MSI, MTI, SEI, SSI, STI; interrupts taken in M before those taken in S
+            irq_code = '0;
+            if      (m_en[11]) irq_code = 64'd11;
+            else if (m_en[3])  irq_code = 64'd3;
+            else if (m_en[7])  irq_code = 64'd7;
+            else if (m_en[9])  irq_code = 64'd9;
+            else if (m_en[1])  irq_code = 64'd1;
+            else if (m_en[5])  irq_code = 64'd5;
+            else if (s_en[9])  irq_code = 64'd9;
+            else if (s_en[1])  irq_code = 64'd1;
+            else if (s_en[5])  irq_code = 64'd5;
+            irq_take = (count != '0) && ((m_en | s_en) != '0);
+        end
         hd_mis   = (hd.funct3[1:0] == 2'd1 && hd.result[0]   != 1'b0) ||
                    (hd.funct3[1:0] == 2'd2 && hd.result[1:0] != 2'd0) ||
                    (hd.funct3[1:0] == 2'd3 && hd.result[2:0] != 3'd0);
@@ -204,6 +305,9 @@ module rob_640
         trap_epc      = '0;
         trap_tval     = '0;
         do_mret       = 1'b0;
+        do_sret       = 1'b0;
+        trap_s        = 1'b0;
+        sfence_o      = 1'b0;
         csr_we        = 1'b0;
         csr_addr      = '0;
         csr_wval      = '0;
@@ -232,7 +336,7 @@ module rob_640
                 if (i == 0 && irq_take) begin
                     trap       = 1'b1;
                     trap_irq   = 1'b1;
-                    trap_cause = (64'd1 << 63) | (irq_pend[2] ? 64'd11 : irq_pend[1] ? 64'd3 : 64'd7);
+                    trap_cause = (64'd1 << 63) | irq_code;
                     trap_epc   = e.pc;
                     stop       = 1'b1;
                 end else if (!e.done) begin
@@ -286,7 +390,7 @@ module rob_640
                             src = e.sdata;
                             wr  = (e.funct3[1:0] == 2'b01) || (e.inst[19:15] != 5'd0);
                             old = csr_rd(a);
-                            if (!csr_exists(a) || (wr && a[11:10] == 2'b11)) begin
+                            if (!csr_ok(a, wr)) begin
                                 trap       = 1'b1;
                                 trap_cause = 64'd2;
                                 trap_epc   = e.pc;
@@ -311,17 +415,46 @@ module rob_640
                         end
                         C_ECALL, C_EBREAK: begin
                             trap       = 1'b1;
-                            trap_cause = (e.cls == C_ECALL) ? 64'd11 : 64'd3;
+                            trap_cause = (e.cls == C_ECALL) ? 64'd8 + 64'(priv) : 64'd3;
                             trap_epc   = e.pc;
                             trap_tval  = (e.cls == C_ECALL) ? 64'd0 : e.pc;
                             stop       = 1'b1;
                         end
-                        C_MRET: begin
-                            cm_valid_o[i] = 1'b1;
-                            do_mret       = 1'b1;
-                            flush_o       = 1'b1;
-                            redirect_pc_o = csr_mepc;
-                            stop          = 1'b1;
+                        C_MRET, C_SRET, C_WFI, C_SFENCE: begin
+                            logic bad;
+                            case (e.cls)
+                                C_MRET:  bad = (priv != PRV_M);
+                                C_SRET:  bad = (priv == PRV_U) || (priv == PRV_S && st_tsr);
+                                C_WFI:   bad = (priv == PRV_U) || (priv == PRV_S && st_tw);
+                                default: bad = (priv == PRV_U) || (priv == PRV_S && st_tvm);
+                            endcase
+                            if (bad) begin
+                                trap       = 1'b1;
+                                trap_cause = 64'd2;
+                                trap_epc   = e.pc;
+                                trap_tval  = {32'd0, e.inst};
+                            end else begin
+                                cm_valid_o[i] = 1'b1;
+                                case (e.cls)
+                                    C_MRET: begin
+                                        do_mret       = 1'b1;
+                                        flush_o       = 1'b1;
+                                        redirect_pc_o = csr_mepc;
+                                    end
+                                    C_SRET: begin
+                                        do_sret       = 1'b1;
+                                        flush_o       = 1'b1;
+                                        redirect_pc_o = csr_sepc;
+                                    end
+                                    C_SFENCE: begin
+                                        sfence_o      = 1'b1;
+                                        flush_o       = 1'b1;
+                                        redirect_pc_o = e.pc + 64'd4;
+                                    end
+                                    default: ;
+                                endcase
+                            end
+                            stop = 1'b1;
                         end
                         C_FENCEI: begin
                             cm_valid_o[i] = 1'b1;
@@ -329,7 +462,7 @@ module rob_640
                             redirect_pc_o = e.pc + 64'd4;
                             stop          = 1'b1;
                         end
-                        C_FENCE, C_WFI: begin
+                        C_FENCE: begin
                             cm_valid_o[i] = 1'b1;
                             stop          = 1'b1;
                         end
@@ -353,9 +486,13 @@ module rob_640
         end
 
         if (trap) begin
+            logic [63:0] tvec;
+            trap_s = trap_irq ? csr_mideleg[trap_cause[5:0]]
+                              : (priv != PRV_M) && csr_medeleg[trap_cause[5:0]];
+            tvec          = trap_s ? csr_stvec : csr_mtvec;
             flush_o       = 1'b1;
-            redirect_pc_o = {csr_mtvec[63:2], 2'b00};
-            if (trap_irq && csr_mtvec[0]) redirect_pc_o = {csr_mtvec[63:2], 2'b00} + {trap_cause[61:0], 2'b00};
+            redirect_pc_o = {tvec[63:2], 2'b00};
+            if (trap_irq && tvec[0]) redirect_pc_o = {tvec[63:2], 2'b00} + {trap_cause[61:0], 2'b00};
         end
     end
 
@@ -365,8 +502,35 @@ module rob_640
             head         <= '0;
             tail         <= '0;
             count        <= '0;
+            priv         <= PRV_M;
             st_mie       <= 1'b0;
             st_mpie      <= 1'b0;
+            st_sie       <= 1'b0;
+            st_spie      <= 1'b0;
+            st_spp       <= 1'b0;
+            st_mpp       <= PRV_M;
+            st_mprv      <= 1'b0;
+            st_sum       <= 1'b0;
+            st_mxr       <= 1'b0;
+            st_tvm       <= 1'b0;
+            st_tw        <= 1'b0;
+            st_tsr       <= 1'b0;
+            csr_stvec    <= '0;
+            csr_sscratch <= '0;
+            csr_sepc     <= '0;
+            csr_scause   <= '0;
+            csr_stval    <= '0;
+            csr_satp     <= '0;
+            csr_medeleg  <= '0;
+            csr_mideleg  <= '0;
+            csr_mip_sw   <= '0;
+            csr_mcounteren <= '0;
+            csr_scounteren <= '0;
+            csr_menvcfg_fiom <= 1'b0;
+            csr_senvcfg_fiom <= 1'b0;
+            csr_pmpcfg0  <= '0;
+            csr_pmpcfg2  <= '0;
+            for (int k = 0; k < 16; k++) csr_pmpaddr[k] <= '0;
             csr_mie      <= '0;
             csr_mtvec    <= '0;
             csr_mscratch <= '0;
@@ -416,7 +580,8 @@ module rob_640
                     n.prd     = disp_prd_i[i];
                     n.old_prd = disp_old_prd_i[i];
                     n.npc     = u.pc + 64'd4;
-                    n.done    = u.cls inside {C_ECALL, C_EBREAK, C_MRET, C_FENCE, C_FENCEI, C_WFI, C_ILLEGAL};
+                    n.done    = u.cls inside {C_ECALL, C_EBREAK, C_MRET, C_SRET, C_SFENCE, C_FENCE, C_FENCEI,
+                                                  C_WFI, C_ILLEGAL};
                     if (u.cls == C_ILLEGAL) begin
                         n.exc   = 1'b1;
                         n.cause = 4'd2;
@@ -443,28 +608,87 @@ module rob_640
             csr_minstret <= csr_minstret + 64'(n_inst);
             if (csr_we) begin
                 case (csr_addr)
-                    12'h300: begin st_mie <= csr_wval[3]; st_mpie <= csr_wval[7]; end
-                    12'h304: csr_mie      <= csr_wval & ((64'd1 << 11) | (64'd1 << 7) | (64'd1 << 3));
+                    12'h300: begin
+                        st_sie  <= csr_wval[1];
+                        st_mie  <= csr_wval[3];
+                        st_spie <= csr_wval[5];
+                        st_mpie <= csr_wval[7];
+                        st_spp  <= csr_wval[8];
+                        st_mpp  <= (csr_wval[12:11] == 2'b10) ? PRV_U : csr_wval[12:11];
+                        st_mprv <= csr_wval[17];
+                        st_sum  <= csr_wval[18];
+                        st_mxr  <= csr_wval[19];
+                        st_tvm  <= csr_wval[20];
+                        st_tw   <= csr_wval[21];
+                        st_tsr  <= csr_wval[22];
+                    end
+                    12'h100: begin
+                        st_sie  <= csr_wval[1];
+                        st_spie <= csr_wval[5];
+                        st_spp  <= csr_wval[8];
+                        st_sum  <= csr_wval[18];
+                        st_mxr  <= csr_wval[19];
+                    end
+                    12'h302: csr_medeleg  <= csr_wval & MEDELEG_MASK;
+                    12'h303: csr_mideleg  <= csr_wval & MIDELEG_MASK;
+                    12'h304: csr_mie      <= csr_wval & MIE_MASK;
+                    12'h104: csr_mie      <= (csr_mie & ~csr_mideleg) | (csr_wval & csr_mideleg);
                     12'h305: csr_mtvec    <= {csr_wval[63:2], 1'b0, csr_wval[0]};
+                    12'h105: csr_stvec    <= {csr_wval[63:2], 1'b0, csr_wval[0]};
+                    12'h306: csr_mcounteren <= csr_wval[31:0];
+                    12'h106: csr_scounteren <= csr_wval[31:0];
+                    12'h30A: csr_menvcfg_fiom <= csr_wval[0];
+                    12'h10A: csr_senvcfg_fiom <= csr_wval[0];
                     12'h340: csr_mscratch <= csr_wval;
                     12'h341: csr_mepc     <= {csr_wval[63:2], 2'b00};
                     12'h342: csr_mcause   <= csr_wval;
                     12'h343: csr_mtval    <= csr_wval;
+                    12'h344: csr_mip_sw   <= csr_wval & MIP_SW_MASK;
+                    12'h140: csr_sscratch <= csr_wval;
+                    12'h141: csr_sepc     <= {csr_wval[63:2], 2'b00};
+                    12'h142: csr_scause   <= csr_wval;
+                    12'h143: csr_stval    <= csr_wval;
+                    12'h144: csr_mip_sw   <= (csr_mip_sw & ~(csr_mideleg & 64'h2)) | (csr_wval & csr_mideleg & 64'h2);
+                    12'h180: if (csr_wval[63:60] == 4'd0 || csr_wval[63:60] == 4'd8)
+                                 csr_satp <= {csr_wval[63:60], 16'd0, csr_wval[43:0]};
+                    12'h3A0: csr_pmpcfg0  <= csr_wval;
+                    12'h3A2: csr_pmpcfg2  <= csr_wval;
                     12'hB00: csr_mcycle   <= csr_wval;
                     12'hB02: csr_minstret <= csr_wval;
-                    default: ;
+                    default: if (csr_addr >= 12'h3B0 && csr_addr <= 12'h3BF)
+                                 csr_pmpaddr[csr_addr[3:0]] <= csr_wval[53:0];
                 endcase
             end
             if (do_mret) begin
+                priv    <= st_mpp;
                 st_mie  <= st_mpie;
                 st_mpie <= 1'b1;
+                st_mpp  <= PRV_U;
+                if (st_mpp != PRV_M) st_mprv <= 1'b0;
             end
-            if (trap) begin
+            if (do_sret) begin
+                priv    <= {1'b0, st_spp};
+                st_sie  <= st_spie;
+                st_spie <= 1'b1;
+                st_spp  <= 1'b0;
+                st_mprv <= 1'b0;
+            end
+            if (trap && trap_s) begin
+                csr_sepc   <= trap_epc;
+                csr_scause <= trap_cause;
+                csr_stval  <= trap_tval;
+                st_spp     <= (priv == PRV_S);
+                st_spie    <= st_sie;
+                st_sie     <= 1'b0;
+                priv       <= PRV_S;
+            end else if (trap) begin
                 csr_mepc   <= trap_epc;
                 csr_mcause <= trap_cause;
                 csr_mtval  <= trap_tval;
+                st_mpp     <= priv;
                 st_mpie    <= st_mie;
                 st_mie     <= 1'b0;
+                priv       <= PRV_M;
             end
 
 `ifdef BRV_TRACE

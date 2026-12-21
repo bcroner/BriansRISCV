@@ -34,6 +34,8 @@ module riscv_soc_tile
     input  logic                    irq_msip_i,
     input  logic                    irq_mtip_i,
     input  logic                    irq_meip_i,
+    input  logic                    irq_seip_i,
+    input  logic [63:0]             mtime_i,
 
     output logic                    core_stall_o,
     output logic [DECODE_WIDTH-1:0] commit_valid_o,
@@ -65,6 +67,8 @@ module riscv_soc_tile
         .irq_msip_i    (irq_msip_i),
         .irq_mtip_i    (irq_mtip_i),
         .irq_meip_i    (irq_meip_i),
+        .irq_seip_i    (irq_seip_i),
+        .mtime_i       (mtime_i),
         .core_stall_o  (core_stall_o),
         .commit_valid_o(commit_valid_o),
         .branch_flush_o(branch_flush),

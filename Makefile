@@ -2,7 +2,7 @@
 #   make lint      Verilator lint, all warnings
 #   make build     cluster simulator with lockstep checking (obj_dir/Vriscv_quad_cluster)
 #   make random    random programs on all four harts, checked against the reference ISS
-#   make isa       official riscv-tests (rv64ui, rv64um, rv64ua, rv64mi)
+#   make isa       official riscv-tests (rv64ui, rv64um, rv64ua, rv64mi, rv64si)
 #   make sw        bare-metal C programs in sw/
 #   make test      all of the above
 #   make dtb fw    device tree and firmware objects
@@ -48,7 +48,7 @@ build/riscv-tests:
 
 isa: $(SIM) build/riscv-tests
 	mkdir -p build/isa
-	cd build/riscv-tests/isa && for s in rv64ui rv64um rv64ua rv64mi; do for f in $$s/*.S; do \
+	cd build/riscv-tests/isa && for s in rv64ui rv64um rv64ua rv64mi rv64si; do for f in $$s/*.S; do \
 	  n=$$s-p-$$(basename $$f .S); case " $(ISA_SKIP) " in *" $$n "*) continue;; esac; \
 	  $(RVGCC) $(RVFLAGS) -fvisibility=hidden -I../env/p -Imacros/scalar -T../env/p/link.ld $$f -o $(CURDIR)/build/isa/$$n || exit 1; \
 	done; done

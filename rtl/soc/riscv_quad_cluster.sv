@@ -114,6 +114,8 @@ module riscv_quad_cluster
                 .irq_msip_i    (msip[c]),
                 .irq_mtip_i    (mtime >= mtimecmp[c]),
                 .irq_meip_i    (1'b0),
+                .irq_seip_i    (1'b0),
+                .mtime_i       (mtime),
                 .core_stall_o  (core_stall_o[c]),
                 .commit_valid_o(commit_valid_o[c]),
                 .minstret_o    (minstret_o[c])

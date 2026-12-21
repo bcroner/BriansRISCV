@@ -1,7 +1,7 @@
 // Reference instruction-set simulator for the BriansRISCV verification harness.
 //
 // Implements exactly the architecture the RTL claims: RV64IMA + Zicsr +
-// Zifencei, machine mode only, the custom-0 IGDC bit-block swap, precise
+// Zifencei, machine, supervisor and user modes with trap delegation, the custom-0 IGDC bit-block swap, precise
 // traps, MRET, and the same CSR set (unimplemented CSRs trap as illegal).
 // The harness steps one Hart per retired instruction reported by the RTL and
 // compares the results.
@@ -45,7 +45,7 @@ struct Outcome {
     bool csr_we = false;
     unsigned csr_addr = 0;
     uint64_t csr_val = 0;
-    bool mret = false;
+    bool mret = false, sret = false;
 };
 
 static inline int64_t sx(uint64_t v, unsigned bits) {
@@ -69,53 +69,144 @@ struct Hart {
     unsigned hartid = 0;
     uint64_t x[32] = {0};
     uint64_t pc = 0x80000000ULL;
-    bool mie_bit = false, mpie_bit = false;
+    unsigned priv = 3;           // 0 U, 1 S, 3 M
+    bool mie_bit = false, mpie_bit = false, sie_bit = false, spie_bit = false, spp = false;
+    bool mprv = false, sum = false, mxr = false, tvm = false, tw = false, tsr = false;
+    unsigned mpp = 3;
     uint64_t mie = 0, mtvec = 0, mscratch = 0, mepc = 0, mcause = 0, mtval = 0, minstret = 0;
+    uint64_t stvec = 0, sscratch = 0, sepc = 0, scause = 0, stval = 0, satp = 0;
+    uint64_t medeleg = 0, mideleg = 0, mip_sw = 0;
+    uint32_t mcounteren = 0, scounteren = 0;
+    bool menvcfg = false, senvcfg = false;
+    uint64_t pmpcfg0 = 0, pmpcfg2 = 0, pmpaddr[16] = {0};
     uint64_t mcycle_shadow = 0;  // last value seen from the RTL
 
-    static constexpr uint64_t MISA = (2ULL << 62) | (1ULL << 0) | (1ULL << 8) | (1ULL << 12);
+    static constexpr uint64_t MISA = (2ULL << 62) | (1ULL << 0) | (1ULL << 8) | (1ULL << 12) |
+                                     (1ULL << 18) | (1ULL << 20);
+    static constexpr uint64_t SSTATUS_MASK = 0x00000003000C0122ULL;
+
+    uint64_t mstatus() const {
+        return (2ULL << 34) | (2ULL << 32) | (uint64_t(tsr) << 22) | (uint64_t(tw) << 21) |
+               (uint64_t(tvm) << 20) | (uint64_t(mxr) << 19) | (uint64_t(sum) << 18) | (uint64_t(mprv) << 17) |
+               (uint64_t(mpp) << 11) | (uint64_t(spp) << 8) | (uint64_t(mpie_bit) << 7) | (uint64_t(spie_bit) << 5) |
+               (uint64_t(mie_bit) << 3) | (uint64_t(sie_bit) << 1);
+    }
 
     uint32_t fetch() const { return mem->in_ram(pc, 4) ? uint32_t(mem->read(pc, 4)) : 0; }
 
     static bool csr_exists(unsigned a) {
         switch (a) {
-            case 0x300: case 0x301: case 0x304: case 0x305: case 0x340: case 0x341: case 0x342:
-            case 0x343: case 0x344: case 0xB00: case 0xB02: case 0xC00: case 0xC02:
+            case 0x300: case 0x301: case 0x302: case 0x303: case 0x304: case 0x305: case 0x306: case 0x30A:
+            case 0x340: case 0x341: case 0x342: case 0x343: case 0x344:
+            case 0x100: case 0x104: case 0x105: case 0x106: case 0x10A:
+            case 0x140: case 0x141: case 0x142: case 0x143: case 0x144: case 0x180:
+            case 0x3A0: case 0x3A2:
+            case 0xB00: case 0xB02: case 0xC00: case 0xC01: case 0xC02:
             case 0xF11: case 0xF12: case 0xF13: case 0xF14: case 0xF15: return true;
             default: break;
         }
-        return (a >= 0xB03 && a <= 0xB1F) || (a >= 0xC03 && a <= 0xC1F) || (a >= 0x323 && a <= 0x33F);
+        return (a >= 0xB03 && a <= 0xB1F) || (a >= 0xC03 && a <= 0xC1F) || (a >= 0x323 && a <= 0x33F) ||
+               (a >= 0x3B0 && a <= 0x3BF);
     }
-    static bool csr_nondet(unsigned a) { return a == 0xB00 || a == 0xC00 || a == 0x344; }
+    static bool csr_nondet(unsigned a) {
+        return a == 0xB00 || a == 0xC00 || a == 0xC01 || a == 0x344 || a == 0x144;
+    }
+    bool csr_ok(unsigned a, bool w) const {
+        if (!csr_exists(a)) return false;
+        if (priv < ((a >> 8) & 3)) return false;
+        if (w && (a >> 10) == 3) return false;
+        if (a == 0x180 && priv == 1 && tvm) return false;
+        if (a >= 0xC00 && a <= 0xC1F) {
+            if (priv != 3 && !((mcounteren >> (a & 31)) & 1)) return false;
+            if (priv == 0 && !((scounteren >> (a & 31)) & 1)) return false;
+        }
+        return true;
+    }
+    // Would the RTL be allowed to take interrupt `code` now?
+    bool irq_enabled(unsigned code) const {
+        if (!((mie >> code) & 1)) return false;
+        if ((mideleg >> code) & 1) return priv == 0 || (priv == 1 && sie_bit);
+        return priv != 3 || mie_bit;
+    }
 
     uint64_t csr_read(unsigned a) const {
         switch (a) {
-            case 0x300: return (3ULL << 11) | (uint64_t(mpie_bit) << 7) | (uint64_t(mie_bit) << 3);
+            case 0x300: return mstatus();
             case 0x301: return MISA;
+            case 0x302: return medeleg;
+            case 0x303: return mideleg;
             case 0x304: return mie;
             case 0x305: return mtvec;
+            case 0x306: return mcounteren;
+            case 0x30A: return menvcfg;
             case 0x340: return mscratch;
             case 0x341: return mepc;
             case 0x342: return mcause;
             case 0x343: return mtval;
+            case 0x344: return mip_sw;                 // external bits come from the RTL
+            case 0x100: return mstatus() & SSTATUS_MASK;
+            case 0x104: return mie & mideleg;
+            case 0x105: return stvec;
+            case 0x106: return scounteren;
+            case 0x10A: return senvcfg;
+            case 0x140: return sscratch;
+            case 0x141: return sepc;
+            case 0x142: return scause;
+            case 0x143: return stval;
+            case 0x144: return mip_sw & mideleg;
+            case 0x180: return satp;
+            case 0x3A0: return pmpcfg0;
+            case 0x3A2: return pmpcfg2;
             case 0xB00: case 0xC00: return mcycle_shadow;
             case 0xB02: case 0xC02: return minstret;
             case 0xF14: return hartid;
-            default: return 0;
+            default: return (a >= 0x3B0 && a <= 0x3BF) ? pmpaddr[a & 15] : 0;
         }
     }
 
     void csr_write(unsigned a, uint64_t v) {
         switch (a) {
-            case 0x300: mie_bit = (v >> 3) & 1; mpie_bit = (v >> 7) & 1; break;
-            case 0x304: mie = v & ((1ULL << 11) | (1ULL << 7) | (1ULL << 3)); break;
+            case 0x300: {
+                sie_bit = (v >> 1) & 1; mie_bit = (v >> 3) & 1; spie_bit = (v >> 5) & 1; mpie_bit = (v >> 7) & 1;
+                spp = (v >> 8) & 1;
+                unsigned m = (v >> 11) & 3; mpp = m == 2 ? 0 : m;
+                mprv = (v >> 17) & 1; sum = (v >> 18) & 1; mxr = (v >> 19) & 1;
+                tvm = (v >> 20) & 1; tw = (v >> 21) & 1; tsr = (v >> 22) & 1;
+                break;
+            }
+            case 0x100:
+                sie_bit = (v >> 1) & 1; spie_bit = (v >> 5) & 1; spp = (v >> 8) & 1;
+                sum = (v >> 18) & 1; mxr = (v >> 19) & 1;
+                break;
+            case 0x302: medeleg = v & 0xB3FF; break;
+            case 0x303: mideleg = v & 0x222; break;
+            case 0x304: mie = v & 0xAAA; break;
+            case 0x104: mie = (mie & ~mideleg) | (v & mideleg); break;
             case 0x305: mtvec = (v & ~3ULL) | (v & 1); break;
+            case 0x105: stvec = (v & ~3ULL) | (v & 1); break;
+            case 0x306: mcounteren = uint32_t(v); break;
+            case 0x106: scounteren = uint32_t(v); break;
+            case 0x30A: menvcfg = v & 1; break;
+            case 0x10A: senvcfg = v & 1; break;
             case 0x340: mscratch = v; break;
             case 0x341: mepc = v & ~3ULL; break;
             case 0x342: mcause = v; break;
             case 0x343: mtval = v; break;
+            case 0x344: mip_sw = v & 0x222; break;
+            case 0x140: sscratch = v; break;
+            case 0x141: sepc = v & ~3ULL; break;
+            case 0x142: scause = v; break;
+            case 0x143: stval = v; break;
+            case 0x144: mip_sw = (mip_sw & ~(mideleg & 2)) | (v & mideleg & 2); break;
+            case 0x180:
+                if ((v >> 60) == 0 || (v >> 60) == 8) satp = (v & (0xFULL << 60)) | (v & ((1ULL << 44) - 1));
+                break;
+            case 0x3A0: pmpcfg0 = v; break;
+            case 0x3A2: pmpcfg2 = v; break;
             case 0xB02: minstret = v; break;
-            default: break;
+            default:
+                if (a >= 0x3B0 && a <= 0x3BF) pmpaddr[a & 15] = v & ((1ULL << 54) - 1);
+                break;
         }
     }
 
@@ -314,17 +405,31 @@ struct Hart {
                 break;  // FENCE / FENCE.I
             case 0x73: {
                 if (f3 == 0) {
-                    if (in == 0x00000073) { o.trap = true; o.cause = 11; o.tval = 0; return o; }
+                    if (f7 == 0x09 && rd == 0) {                           // SFENCE.VMA
+                        if (priv == 0 || (priv == 1 && tvm)) return ill();
+                        break;
+                    }
+                    if (in == 0x00000073) { o.trap = true; o.cause = 8 + priv; o.tval = 0; return o; }
                     if (in == 0x00100073) { o.trap = true; o.cause = 3; o.tval = pc; return o; }
-                    if (in == 0x30200073) { o.mret = true; o.npc = mepc; return o; }
-                    if (in == 0x10500073) break;  // WFI
+                    if (in == 0x30200073) {
+                        if (priv != 3) return ill();
+                        o.mret = true; o.npc = mepc; return o;
+                    }
+                    if (in == 0x10200073) {
+                        if (priv == 0 || (priv == 1 && tsr)) return ill();
+                        o.sret = true; o.npc = sepc; return o;
+                    }
+                    if (in == 0x10500073) {                                 // WFI
+                        if (priv == 0 || (priv == 1 && tw)) return ill();
+                        break;
+                    }
                     return ill();
                 }
                 if (f3 == 4) return ill();
                 unsigned ca = in >> 20;
                 uint64_t src = (f3 & 4) ? rs1 : a;
                 bool w = (f3 & 3) == 1 || rs1 != 0;
-                if (!csr_exists(ca) || (w && (ca >> 10) == 3)) return ill();
+                if (!csr_ok(ca, w)) return ill();
                 uint64_t old = csr_read(ca);
                 o.nondet = csr_nondet(ca);
                 wr(old);
@@ -345,19 +450,34 @@ struct Hart {
     void retire(const Outcome& o, bool use_override, uint64_t rd_override) {
         if (o.rd_we) x[o.rd] = use_override ? rd_override : o.rd_val;
         if (o.csr_we) csr_write(o.csr_addr, o.csr_val);
-        if (o.mret) { mie_bit = mpie_bit; mpie_bit = true; }
+        if (o.mret) {
+            priv = mpp; mie_bit = mpie_bit; mpie_bit = true;
+            if (mpp != 3) mprv = false;
+            mpp = 0;
+        }
+        if (o.sret) {
+            priv = spp ? 1 : 0; sie_bit = spie_bit; spie_bit = true; spp = false; mprv = false;
+        }
         if (!o.wrote_minstret) ++minstret;
         pc = o.npc;
     }
 
     void take_trap(uint64_t cause, uint64_t tval) {
-        mepc = pc;
-        mcause = cause;
-        mtval = tval;
-        mpie_bit = mie_bit;
-        mie_bit = false;
-        uint64_t base = mtvec & ~3ULL;
-        pc = ((mtvec & 1) && (cause >> 63)) ? base + 4 * (cause & 0x3F) : base;
+        bool irq = cause >> 63;
+        unsigned code = unsigned(cause & 63);
+        bool to_s = irq ? ((mideleg >> code) & 1) : (priv != 3 && ((medeleg >> code) & 1));
+        uint64_t tvec;
+        if (to_s) {
+            sepc = pc; scause = cause; stval = tval;
+            spp = priv == 1; spie_bit = sie_bit; sie_bit = false; priv = 1;
+            tvec = stvec;
+        } else {
+            mepc = pc; mcause = cause; mtval = tval;
+            mpp = priv; mpie_bit = mie_bit; mie_bit = false; priv = 3;
+            tvec = mtvec;
+        }
+        uint64_t base = tvec & ~3ULL;
+        pc = ((tvec & 1) && irq) ? base + 4 * code : base;
     }
 };
 

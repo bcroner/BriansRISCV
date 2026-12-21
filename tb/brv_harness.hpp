@@ -125,7 +125,7 @@ public:
         }
         if (cause >> 63) {
             unsigned code = unsigned(cause & 63);
-            if (!H.mie_bit || !((H.mie >> code) & 1)) {
+            if (!H.irq_enabled(code)) {
                 snprintf(buf, sizeof buf, "hart %d pc %016" PRIx64 ": interrupt %u taken while disabled", h, epc, code);
                 return fail(buf);
             }

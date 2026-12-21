@@ -149,11 +149,14 @@ module decode_10wide
                 else                   ill = 1'b1;
             end
             7'b1110011: begin  // SYSTEM
-                if (f3 == 3'b000) begin
+                if (f3 == 3'b000 && f7 == 7'b0001001 && inst[11:7] == 5'd0) begin
+                    u.cls = C_SFENCE;   // SFENCE.VMA (flushes all translations)
+                end else if (f3 == 3'b000) begin
                     case (inst)
                         32'h0000_0073: u.cls = C_ECALL;
                         32'h0010_0073: u.cls = C_EBREAK;
                         32'h3020_0073: u.cls = C_MRET;
+                        32'h1020_0073: u.cls = C_SRET;
                         32'h1050_0073: u.cls = C_WFI;
                         default:       ill = 1'b1;
                     endcase

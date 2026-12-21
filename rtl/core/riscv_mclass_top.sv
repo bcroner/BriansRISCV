@@ -1,4 +1,4 @@
-// BriansRISCV M-Class core: superscalar out-of-order RV64IM + Zicsr + Zifencei.
+// BriansRISCV M-Class core: superscalar out-of-order RV64IMA + Zicsr + Zifencei, M/S/U modes.
 //
 //   fetch (TAGE + RAS) -> fetch buffer -> decode + rename + dispatch
 //     -> issue queue -> NUM_ALU ALU pipes / multiply-divide unit
@@ -28,6 +28,8 @@ module riscv_mclass_top
     input  logic                    irq_msip_i,
     input  logic                    irq_mtip_i,
     input  logic                    irq_meip_i,
+    input  logic                    irq_seip_i,
+    input  logic [63:0]             mtime_i,
 
     // Telemetry
     output logic                    core_stall_o,    // fetch buffer full but not accepted
@@ -42,6 +44,12 @@ module riscv_mclass_top
 
     logic flush;
     logic [XLEN-1:0] redirect_pc;
+
+    // privilege and translation state (from the CSR file in the ROB)
+    logic [1:0]  priv, mpp;
+    logic        sfence, mprv, sum, mxr;
+    logic [63:0] satp;
+    wire unused_xlat = &{1'b0, priv, mpp, sfence, mprv, sum, mxr, satp};
 
     // fetch
     logic [DECODE_WIDTH-1:0] fb_valid, fb_pred_taken;
@@ -295,6 +303,15 @@ module riscv_mclass_top
         .irq_msip_i    (irq_msip_i),
         .irq_mtip_i    (irq_mtip_i),
         .irq_meip_i    (irq_meip_i),
+        .irq_seip_i    (irq_seip_i),
+        .mtime_i       (mtime_i),
+        .priv_o        (priv),
+        .sfence_o      (sfence),
+        .satp_o        (satp),
+        .mprv_o        (mprv),
+        .mpp_o         (mpp),
+        .sum_o         (sum),
+        .mxr_o         (mxr),
         .minstret_o    (minstret_o)
     );
 

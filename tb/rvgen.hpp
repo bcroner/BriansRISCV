@@ -314,6 +314,7 @@ public:
             P.emit(CSR(0x341, 31, 1, 0));
             P.emit(0x30200073);
             P.patch_branch(to_irq, P.code.size());
+            P.emit(CSR(0x344, 0, 1, 0));                // csrw mip, x0 (software-pending SSIP/STIP/SEIP)
             P.emit(I(1, 31, 1, 31, 0x13));              // slli x31, x31, 1
             P.emit(I(1, 31, 5, 31, 0x13));              // srli x31, x31, 1
             P.emit(I(7, 0, 0, 28, 0x13));               // li x28, 7
