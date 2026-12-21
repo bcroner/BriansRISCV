@@ -36,7 +36,11 @@ static Harness* g_harness = nullptr;
 class Harness {
 public:
     static constexpr uint64_t RAM_BASE = 0x80000000ULL;
+#ifdef BRV_RAM_MB
+    static constexpr uint64_t RAM_BYTES = uint64_t(BRV_RAM_MB) << 20;
+#else
     static constexpr uint64_t RAM_BYTES = 8ULL << 20;
+#endif
 
     iss::Memory mem{RAM_BYTES};
     std::vector<iss::Hart> harts;
@@ -229,6 +233,8 @@ public:
         };
         top->rst_n = 0;
         top->load_en_i = 0;
+        top->uart_rx_valid_i = 0;
+        top->uart_rx_data_i = 0;
         top->tohost_addr_i = tohost;
         top->clk = 0;
         top->eval();

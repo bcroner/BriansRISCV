@@ -13,7 +13,7 @@ RTL := rtl/pkg/riscv_mclass_pkg.sv \
        rtl/backend/rename_10wide.sv rtl/backend/issue_queue.sv rtl/backend/phys_regfile.sv \
        rtl/backend/exec_21pipe_engine.sv rtl/backend/rob_640.sv \
        rtl/core/riscv_mclass_top.sv rtl/mem/l1d_cache.sv rtl/mem/tlb_sv39.sv rtl/mem/pmp_check.sv \
-       rtl/soc/riscv_soc_tile.sv rtl/soc/riscv_quad_cluster.sv
+       rtl/soc/riscv_soc_tile.sv rtl/soc/uart16550.sv rtl/soc/plic.sv rtl/soc/riscv_quad_cluster.sv
 
 VFLAGS  ?=
 JOBS    ?= 0
@@ -65,7 +65,8 @@ sw: $(SIM)
 	$(RVGCC) $(RVFLAGS) -O2 -ffreestanding -Wl,--no-warn-rwx-segments -T sw/link.ld sw/crt0.S sw/smp_demo.c -o build/sw/smp_demo.elf
 	$(RVGCC) $(RVFLAGS) -Wl,--no-warn-rwx-segments -T sw/link.ld sw/pmp_test.S -o build/sw/pmp_test.elf
 	$(RVGCC) $(RVFLAGS) -Wl,--no-warn-rwx-segments -T sw/link.ld sw/xpage_test.S -o build/sw/xpage_test.elf
-	$(SIM) +elf=build/sw/pmp_test.elf +elf=build/sw/xpage_test.elf +elf=build/sw/smp_demo.elf +maxcycles=20000000
+	$(RVGCC) $(RVFLAGS) -Wl,--no-warn-rwx-segments -T sw/link.ld sw/irq_test.S -o build/sw/irq_test.elf
+	$(SIM) +elf=build/sw/pmp_test.elf +elf=build/sw/xpage_test.elf +elf=build/sw/irq_test.elf +elf=build/sw/smp_demo.elf +maxcycles=20000000
 
 test: lint random isa sw
 

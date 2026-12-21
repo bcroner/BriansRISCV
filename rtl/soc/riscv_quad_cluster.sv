@@ -8,7 +8,10 @@
 //     granted, so they are indivisible; each hart has one LR reservation on a
 //     64-byte line, cleared by any other hart's write to that line
 //   * RAM at RAM_BASE (behavioral model, preloaded through load_*_i)
-//   * CLINT at 0x0200_0000 (msip, mtimecmp, mtime), 16550-style UART transmit
+//   * PLIC at 0x0C00_0000 (two contexts per hart; source 1 is the UART)
+//   * 16550 UART at 0x1000_0000 (uart16550; transmit is instant, one byte of
+//     receive buffer fed by the testbench)
+//   * CLINT at 0x0200_0000 (msip, mtimecmp, mtime), the 16550 UART's transmit
 //     register at 0x1000_0000, a test finisher at 0x0010_0000 (write 0x5555
 //     to pass, (code << 16) | 0x3333 to fail), and an optional tohost word
 //     for riscv-tests (tohost_addr_i, 0 = off)
@@ -17,9 +20,17 @@
 module riscv_quad_cluster
     import riscv_mclass_pkg::*;
 #(
+`ifdef BRV_NUM_CORES
+    parameter int unsigned NUM_CORES = `BRV_NUM_CORES,
+`else
     parameter int unsigned NUM_CORES = 4,
+`endif
     parameter logic [63:0] RAM_BASE  = 64'h8000_0000,
+`ifdef BRV_RAM_MB
+    parameter logic [63:0] RAM_BYTES = 64'(`BRV_RAM_MB) << 20
+`else
     parameter logic [63:0] RAM_BYTES = 64'h0080_0000   // 8 MB
+`endif
 )(
     input  logic                    clk,
     input  logic                    rst_n,
@@ -35,6 +46,9 @@ module riscv_quad_cluster
     output logic [63:0]             exit_val_o,
     output logic                    uart_tx_valid_o,
     output logic [7:0]              uart_tx_data_o,
+    input  logic                    uart_rx_valid_i,
+    input  logic [7:0]              uart_rx_data_i,
+    output logic                    uart_rx_ready_o,
 
     // Per-core telemetry
     output logic [NUM_CORES-1:0]    core_stall_o,
@@ -46,6 +60,7 @@ module riscv_quad_cluster
     localparam int unsigned MB        = $clog2(MEM_WORDS);
     localparam logic [63:0] CLINT     = 64'h0200_0000;
     localparam logic [63:0] UART      = 64'h1000_0000;
+    localparam logic [63:0] PLIC      = 64'h0C00_0000;
     localparam logic [63:0] FINISHER  = 64'h0010_0000;
     localparam int unsigned CB        = (NUM_CORES > 1) ? $clog2(NUM_CORES) : 1;
 
@@ -85,6 +100,9 @@ module riscv_quad_cluster
     logic [NUM_CORES-1:0] msip;
     logic [63:0]          mtimecmp [NUM_CORES];
     logic [63:0]          mtime;
+    logic [NUM_CORES-1:0] meip, seip;
+    logic                 uart_irq;
+    logic [63:0]          uart_rdata, plic_rdata;
 
     genvar c;
     generate
@@ -117,8 +135,8 @@ module riscv_quad_cluster
                 .snoop_wmask_i (snoop_wmask),
                 .irq_msip_i    (msip[c]),
                 .irq_mtip_i    (mtime >= mtimecmp[c]),
-                .irq_meip_i    (1'b0),
-                .irq_seip_i    (1'b0),
+                .irq_meip_i    (meip[c]),
+                .irq_seip_i    (seip[c]),
                 .mtime_i       (mtime),
                 .core_stall_o  (core_stall_o[c]),
                 .commit_valid_o(commit_valid_o[c]),
@@ -181,10 +199,52 @@ module riscv_quad_cluster
                     if (64'(h) == ((off - 64'h4000) >> 3)) r = mtimecmp[h];
             end
         end else if (a >= UART && a < UART + 64'h100 && a[7:3] == 5'd0) begin
-            r = 64'h60 << 40;  // LSR: transmitter empty
+            r = uart_rdata;
+        end else if (a >= PLIC && a < PLIC + 64'h400_0000) begin
+            r = plic_rdata;
         end
         return r;
     endfunction
+
+    // ---------------- UART and PLIC ----------------
+    wire uart_sel = any && !t_line[g] && ga >= UART && ga < UART + 64'h8;
+    wire plic_sel = any && !t_line[g] && ga >= PLIC && ga < PLIC + 64'h400_0000;
+
+    uart16550 u_uart (
+        .clk       (clk),
+        .rst_n     (rst_n),
+        .req_i     (uart_sel),
+        .we_i      (t_we[g]),
+        .wdata_i   (t_wdata[g]),
+        .mask_i    (t_wmask[g]),
+        .rdata_o   (uart_rdata),
+        .irq_o     (uart_irq),
+        .tx_valid_o(uart_tx_valid_o),
+        .tx_data_o (uart_tx_data_o),
+        .rx_valid_i(uart_rx_valid_i),
+        .rx_data_i (uart_rx_data_i),
+        .rx_ready_o(uart_rx_ready_o)
+    );
+
+    logic [31:1] plic_src;
+    always_comb begin
+        plic_src    = '0;
+        plic_src[1] = uart_irq;
+    end
+
+    plic #(.NSRC(31), .NHART(NUM_CORES)) u_plic (
+        .clk    (clk),
+        .rst_n  (rst_n),
+        .req_i  (plic_sel),
+        .we_i   (t_we[g]),
+        .off_i  (ga[25:0]),
+        .wdata_i(t_wdata[g]),
+        .mask_i (t_wmask[g]),
+        .rdata_o(plic_rdata),
+        .src_i  (plic_src),
+        .meip_o (meip),
+        .seip_o (seip)
+    );
 
     // ---------------- atomics ----------------
     logic        amo_wr;      // the granted atomic writes RAM
@@ -256,8 +316,6 @@ module riscv_quad_cluster
             exit_valid_o    <= 1'b0;
             exit_src_o      <= 1'b0;
             exit_val_o      <= '0;
-            uart_tx_valid_o <= 1'b0;
-            uart_tx_data_o  <= '0;
             for (int h = 0; h < NUM_CORES; h++) mtimecmp[h] <= '1;
             resv_valid      <= '0;
             for (int h = 0; h < NUM_CORES; h++) resv_line[h] <= '0;
@@ -277,7 +335,6 @@ module riscv_quad_cluster
             end
             mtime           <= mtime + 64'd1;
             exit_valid_o    <= 1'b0;
-            uart_tx_valid_o <= 1'b0;
             if (any) rr <= CB'((int'(g) + 1) % NUM_CORES);
 
             if (any && t_we[g]) begin
@@ -302,9 +359,6 @@ module riscv_quad_cluster
                                 for (int b = 0; b < 8; b++)
                                     if (wm[b]) mtimecmp[h][b*8 +: 8] <= wd[b*8 +: 8];
                     end
-                end else if (ga == UART && wm[0]) begin
-                    uart_tx_valid_o <= 1'b1;
-                    uart_tx_data_o  <= wd[7:0];
                 end else if (ga == FINISHER && wm[0]) begin
                     if (wd[15:0] == 16'h5555 || wd[15:0] == 16'h3333) begin
                         exit_valid_o <= 1'b1;
