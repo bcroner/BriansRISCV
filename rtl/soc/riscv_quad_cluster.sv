@@ -370,13 +370,17 @@ module riscv_quad_cluster
         end
     end
 
-    // RAM writes (no reset: the image is preloaded before reset is released)
+    // RAM writes (no reset: the image is preloaded before reset is released).
+    // The word index is computed outside the byte loop (some Verilator
+    // versions fail on a function call in the index of a sliced NBA).
+    wire [MB-1:0] wr_idx = widx(ga);
+    wire [MB-1:0] ld_idx = widx(load_addr_i);
     always_ff @(posedge clk) begin
         if (load_en_i) begin
-            if (in_ram(load_addr_i)) mem[widx(load_addr_i)] <= load_data_i;
+            if (in_ram(load_addr_i)) mem[ld_idx] <= load_data_i;
         end else if (any && (t_we[g] || amo_wr) && in_ram(ga)) begin
             for (int b = 0; b < 8; b++)
-                if (t_wmask[g][b]) mem[widx(ga)][b*8 +: 8] <= (t_amo[g] ? amo_wd[b*8 +: 8] : t_wdata[g][b*8 +: 8]);
+                if (t_wmask[g][b]) mem[wr_idx][b*8 +: 8] <= (t_amo[g] ? amo_wd[b*8 +: 8] : t_wdata[g][b*8 +: 8]);
         end
     end
 
