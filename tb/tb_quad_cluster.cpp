@@ -41,6 +41,16 @@ int main(int argc, char** argv) {
     uint64_t max_cycles = 2000000;
     bool verbose = false;
     unsigned trace_traps = 0, trace_commits = 0;
+    std::string exit_on, input, input_after;
+    uint64_t trace_from = 0;
+    bool trace_mmio = false;
+    auto unescape = [](std::string v) {
+        std::string o;
+        for (size_t i = 0; i < v.size(); ++i)
+            if (v[i] == '\\' && i + 1 < v.size()) { char c = v[++i]; o += c == 'n' ? '\n' : c == 'r' ? '\r' : c; }
+            else o += v[i];
+        return o;
+    };
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a.rfind("+elf=", 0) == 0) elfs.push_back(a.substr(5));
@@ -57,6 +67,11 @@ int main(int argc, char** argv) {
         else if (a == "+verbose") verbose = true;
         else if (a.rfind("+traps=", 0) == 0) trace_traps = unsigned(std::stoul(a.substr(7)));
         else if (a.rfind("+commits=", 0) == 0) trace_commits = unsigned(std::stoul(a.substr(9)));
+        else if (a.rfind("+trace_from=", 0) == 0) trace_from = std::stoull(a.substr(12));
+        else if (a == "+mmio") trace_mmio = true;
+        else if (a.rfind("+exit_on=", 0) == 0) exit_on = unescape(a.substr(9));
+        else if (a.rfind("+input=", 0) == 0) input = unescape(a.substr(7));
+        else if (a.rfind("+input_after=", 0) == 0) input_after = unescape(a.substr(13));
     }
     if (elfs.empty() && bins.empty() && seed < 0) seed = 1;
 
@@ -65,6 +80,11 @@ int main(int argc, char** argv) {
         H.verbose = verbose;
         H.trace_traps = trace_traps;
         H.trace_commits = trace_commits;
+        H.exit_on = exit_on;
+        H.trace_from = trace_from;
+        H.trace_mmio = trace_mmio;
+        H.input = input;
+        H.input_after = input_after;
         for (auto& b : bins)
             if (!H.load_bin(b.first, b.second)) { printf("cannot load %s\n", b.first.c_str()); return 2; }
         RunResult r = run_image(H, 0, max_cycles);

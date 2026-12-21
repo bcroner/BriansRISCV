@@ -1,3 +1,16 @@
+# Changes (21 December 2026): Linux boot
+
+On the `linux-boot` branch, step by step, each checked by the official riscv-tests and the lockstep ISS:
+
+- **A extension.** LR/SC and AMOs are performed by the cluster bus in one transaction; one LR reservation per hart and 64-byte line.
+- **Supervisor and user modes.** Full mstatus, the supervisor CSR set, medeleg/mideleg, counter enables, the time CSR, SRET, SFENCE.VMA, privilege checks, delegated traps and supervisor interrupts.
+- **Sv39.** Shared TLB, page-table walker at the ROB head, C_IWALK marker for fetch misses, Svade, MPRV/SUM/MXR; satp writes and SFENCE.VMA flush.
+- **PMP.** 16 entries enforced on fetch (with a one-instruction fallback where a bundle straddles a region), data and page-table reads; page tables outside RAM raise access faults.
+- **C extension.** Parcel-based fetch with an expander, page-crossing 32-bit instructions through a second fetch port and TLB port, IALIGN 16.
+- **PLIC and 16550 UART**, a device-tree generator, a 1-hart 64 MB boot simulator, flat-binary loading, console input and exit-on-text in the testbench.
+- **Bug found by the boot:** read-modify-writes of mip took SEIP from the PLIC line and latched it into the software SEIP bit, so one UART interrupt became a permanent interrupt storm. RMW of mip now uses only the software bit (regression in `sw/irq_test.S`).
+- OpenSBI 1.6 and Linux 6.12 boot to a userspace shell (`sw/linux/`, `docs/linux-boot.log`).
+
 # Changes (18 December 2026)
 
 The original RTL did not compile. Even with the compile errors fixed, it could not run a program:

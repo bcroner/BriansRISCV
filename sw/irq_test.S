@@ -6,6 +6,7 @@
 #    handler clears IER and completes; exactly one interrupt must arrive.
 # 2. S mode: SEI delegated, source 1 enabled for context 1 (hart 0 S) only.
 #    The same sequence must arrive as a supervisor external interrupt.
+# 3. Regression: csrc mip while the PLIC drives SEIP must not latch SEIP.
 # Also prints "irq ok" through the UART.
 
     .equ FINISHER, 0x00100000
@@ -65,6 +66,32 @@ _start:
     sw    zero, 0(t1)               # context 1 threshold 0
     li    t0, 0x200
     csrs  mideleg, t0               # delegate SEI
+
+    # Regression: a read-modify-write of mip while the PLIC drives SEIP must
+    # not latch SEIP into mip's software bit. Raise the source (S context,
+    # taken neither in M nor yet in S), csrc mip, silence, claim and complete
+    # it, then SEIP must read 0.
+    li    t0, 0x02
+    sb    t0, 1(s0)                 # IER.ETBEI: PLIC raises SEIP
+    li    s5, 50
+1:  addi  s5, s5, -1
+    bnez  s5, 1b
+    csrr  t0, mip
+    andi  t0, t0, 0x200
+    beqz  t0, fail                  # SEIP should be visible now
+    li    t0, 0x20
+    csrc  mip, t0                   # RMW of mip (clears STIP)
+    sb    zero, 1(s0)               # IER = 0: the line drops
+    li    t1, 0x201004
+    add   t1, t1, s2
+    lw    t2, 0(t1)                 # claim (the PLIC keeps it pending until then)
+    sw    t2, 0(t1)                 # and complete
+    li    s5, 50
+1:  addi  s5, s5, -1
+    bnez  s5, 1b
+    csrr  t0, mip
+    andi  t0, t0, 0x200
+    bnez  t0, fail                  # SEIP must be gone: nothing pending in the PLIC
     la    t0, strap
     csrw  stvec, t0
     li    t0, 0x200

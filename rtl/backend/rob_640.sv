@@ -507,7 +507,7 @@ module rob_640
                         C_CSR: begin
                             logic [11:0] a;
                             logic        wr;
-                            logic [63:0] old, src;
+                            logic [63:0] old, src, rmw;
                             a   = e.inst[31:20];
                             src = e.sdata;
                             wr  = (e.funct3[1:0] == 2'b01) || (e.inst[19:15] != 5'd0);
@@ -521,10 +521,13 @@ module rob_640
                                 cm_valid_o[i] = 1'b1;
                                 csr_we   = wr;
                                 csr_addr = a;
+                                // A read-modify-write of mip sees only the software-writable
+                                // SEIP bit, never the PLIC's line (privileged spec, mip).
+                                rmw = (a == 12'h344) ? ((old & ~64'h200) | (csr_mip_sw & 64'h200)) : old;
                                 case (e.funct3[1:0])
                                     2'b01:   csr_wval = src;
-                                    2'b10:   csr_wval = old | src;
-                                    default: csr_wval = old & ~src;
+                                    2'b10:   csr_wval = rmw | src;
+                                    default: csr_wval = rmw & ~src;
                                 endcase
                                 if (e.has_rd) begin
                                     cm_wb_valid_o = 1'b1;

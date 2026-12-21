@@ -67,7 +67,7 @@ public:
     void on_commit(int h, uint64_t pc, uint32_t inst, int rd_we, int rd, uint64_t rd_val,
                    uint64_t maddr, uint64_t mdata) {
         if (failed) return;
-        if (trace_commits) {
+        if (trace_commits && cycle >= trace_from) {
             --trace_commits;
             printf("  commit hart %d cycle %" PRIu64 " pc %016" PRIx64 " inst %08x priv %u\n", h, cycle, pc, inst,
                    harts[unsigned(h)].priv);
@@ -82,6 +82,10 @@ public:
         }
         iss::Outcome o = H.step();
         uint32_t in = o.inst;
+        if (trace_mmio && cycle >= trace_from && (o.is_load || o.is_store) &&
+            o.paddr >= 0x0C000000 && o.paddr < 0x10000100)
+            printf("  mmio cycle %" PRIu64 " pc %016" PRIx64 " %s pa %08" PRIx64 " rd %016" PRIx64
+                   " st %016" PRIx64 "\n", cycle, pc, o.is_store ? "store" : "load ", o.paddr, rd_val, mdata);
         if (o.trap) {
             snprintf(buf, sizeof buf, "hart %d pc %016" PRIx64 " inst %08x: retired, but the reference traps (cause %" PRIu64 ")",
                      h, pc, in, o.cause);
@@ -123,12 +127,19 @@ public:
         ++res.retired;
     }
 
+    std::string exit_on;        // +exit_on=TEXT: pass once the console has printed TEXT
+    std::string input;          // +input=TEXT: typed into the UART ...
+    std::string input_after;    // ... once the console has printed this (+input_after=TEXT)
+    size_t input_pos = 0;
+    uint64_t next_input_cycle = 0;
+    uint64_t trace_from = 0;    // +trace_from=CYCLE: traces below start at this cycle
+    bool trace_mmio = false;    // +mmio: print device loads and stores (PLIC, UART)
     unsigned trace_traps = 0;   // +traps=N: print the first N traps
     unsigned trace_commits = 0; // +commits=N: print the first N retired instructions
 
     void on_trap(int h, uint64_t cause, uint64_t epc, uint64_t tval) {
         if (failed) return;
-        if (trace_traps) {
+        if (trace_traps && cycle >= trace_from) {
             --trace_traps;
             printf("  trap hart %d cycle %" PRIu64 " cause %" PRIx64 " epc %016" PRIx64 " tval %016" PRIx64 "\n",
                    h, cycle, cause, epc, tval);
@@ -269,6 +280,19 @@ public:
                 char ch = char(top->uart_tx_data_o);
                 res.uart += ch;
                 if (verbose) { putchar(ch); fflush(stdout); }
+                if (!exit_on.empty() && res.uart.size() >= exit_on.size() &&
+                    res.uart.compare(res.uart.size() - exit_on.size(), exit_on.size(), exit_on) == 0) {
+                    res.pass = true;
+                    break;
+                }
+            }
+            // typed input: one byte at a time, a few thousand cycles apart
+            top->uart_rx_valid_i = 0;
+            if (input_pos < input.size() && cycle >= next_input_cycle && top->uart_rx_ready_o &&
+                (input_after.empty() || res.uart.find(input_after) != std::string::npos)) {
+                top->uart_rx_valid_i = 1;
+                top->uart_rx_data_i = uint8_t(input[input_pos++]);
+                next_input_cycle = cycle + 5000;
             }
             if (top->exit_valid_o) {
                 uint64_t v = top->exit_val_o;
@@ -283,7 +307,7 @@ public:
             }
             if (cycle - last_retire_cycle > 20000) fail("no instruction retired for 20000 cycles (deadlock)");
         }
-        if (!failed && !top->exit_valid_o && cycle >= max_cycles) fail("cycle limit reached");
+        if (!failed && !res.pass && !top->exit_valid_o && cycle >= max_cycles) fail("cycle limit reached");
         if (failed) res.pass = false;
         res.cycles = cycle;
         return res;
