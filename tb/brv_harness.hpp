@@ -71,15 +71,15 @@ public:
                      h, cycle, pc, H.pc);
             return fail(buf);
         }
-        uint32_t in = H.fetch();
-        if (in != inst) {
-            snprintf(buf, sizeof buf, "hart %d pc %016" PRIx64 ": instruction %08x, memory holds %08x", h, pc, inst, in);
-            return fail(buf);
-        }
-        iss::Outcome o = H.execute(in);
+        iss::Outcome o = H.step();
+        uint32_t in = o.inst;
         if (o.trap) {
             snprintf(buf, sizeof buf, "hart %d pc %016" PRIx64 " inst %08x: retired, but the reference traps (cause %" PRIu64 ")",
                      h, pc, in, o.cause);
+            return fail(buf);
+        }
+        if (in != inst) {
+            snprintf(buf, sizeof buf, "hart %d pc %016" PRIx64 ": instruction %08x, memory holds %08x", h, pc, inst, in);
             return fail(buf);
         }
         bool dut_we = rd_we && rd != 0;
@@ -107,8 +107,8 @@ public:
                          h, pc, mdata & m, want);
                 return fail(buf);
             }
-            if (mem.in_ram(o.maddr, o.msize) && !(o.sc && rd_val != 0))
-                pending.push_back({o.maddr, o.msize, o.mdata});
+            if (mem.in_ram(o.paddr, o.msize) && !(o.sc && rd_val != 0))
+                pending.push_back({o.paddr, o.msize, o.mdata});
         }
         H.retire(o, o.nondet, rd_val);
         ++res.retired;
@@ -133,12 +133,12 @@ public:
             ++res.irqs;
             return;
         }
-        iss::Outcome o = H.execute(H.fetch());
+        iss::Outcome o = H.step();
         if (!o.trap || o.cause != cause || o.tval != tval) {
             snprintf(buf, sizeof buf,
                      "hart %d pc %016" PRIx64 " inst %08x: trap cause %" PRIu64 " tval %016" PRIx64
                      ", reference trap=%d cause %" PRIu64 " tval %016" PRIx64,
-                     h, epc, H.fetch(), cause, tval, o.trap, o.cause, o.tval);
+                     h, epc, o.inst, cause, tval, o.trap, o.cause, o.tval);
             return fail(buf);
         }
         H.take_trap(cause, tval);

@@ -2,7 +2,8 @@
 #   make lint      Verilator lint, all warnings
 #   make build     cluster simulator with lockstep checking (obj_dir/Vriscv_quad_cluster)
 #   make random    random programs on all four harts, checked against the reference ISS
-#   make isa       official riscv-tests (rv64ui, rv64um, rv64ua, rv64mi, rv64si)
+#   make isa       official riscv-tests: physical (-p) rv64ui/um/ua/mi/si and
+#                  virtual-memory (-v, Sv39, user mode) rv64ui/um/ua
 #   make sw        bare-metal C programs in sw/
 #   make test      all of the above
 #   make dtb fw    device tree and firmware objects
@@ -11,7 +12,7 @@ RTL := rtl/pkg/riscv_mclass_pkg.sv \
        rtl/frontend/tage_predictor.sv rtl/frontend/fetch_10wide.sv rtl/frontend/decode_10wide.sv \
        rtl/backend/rename_10wide.sv rtl/backend/issue_queue.sv rtl/backend/phys_regfile.sv \
        rtl/backend/exec_21pipe_engine.sv rtl/backend/rob_640.sv \
-       rtl/core/riscv_mclass_top.sv rtl/mem/l1d_cache.sv \
+       rtl/core/riscv_mclass_top.sv rtl/mem/l1d_cache.sv rtl/mem/tlb_sv39.sv \
        rtl/soc/riscv_soc_tile.sv rtl/soc/riscv_quad_cluster.sv
 
 VFLAGS  ?=
@@ -23,7 +24,7 @@ RVGCC   ?= riscv64-unknown-elf-gcc
 RVFLAGS := -march=rv64ima_zicsr_zifencei -mabi=lp64 -mcmodel=medany -static -nostdlib -nostartfiles
 RVTESTS_COMMIT := d11abcf43810c3f3abcb3e033d4b7de165cd07e7
 # optional features this core does not implement: debug triggers, PMP, misaligned access in hardware
-ISA_SKIP := rv64mi-p-breakpoint rv64mi-p-pmpaddr rv64ui-p-ma_data
+ISA_SKIP := rv64mi-p-breakpoint rv64mi-p-pmpaddr rv64ui-p-ma_data rv64ui-v-ma_data
 
 SIM := obj_dir/Vriscv_quad_cluster
 
@@ -52,7 +53,12 @@ isa: $(SIM) build/riscv-tests
 	  n=$$s-p-$$(basename $$f .S); case " $(ISA_SKIP) " in *" $$n "*) continue;; esac; \
 	  $(RVGCC) $(RVFLAGS) -fvisibility=hidden -I../env/p -Imacros/scalar -T../env/p/link.ld $$f -o $(CURDIR)/build/isa/$$n || exit 1; \
 	done; done
-	$(SIM) $$(for e in build/isa/*; do echo +elf=$$e; done) +maxcycles=500000
+	cd build/riscv-tests/isa && for s in rv64ui rv64um rv64ua; do for f in $$s/*.S; do \
+	  n=$$s-v-$$(basename $$f .S); case " $(ISA_SKIP) " in *" $$n "*) continue;; esac; \
+	  $(RVGCC) $(subst rv64ima_,rv64imafd_,$(RVFLAGS)) -fvisibility=hidden -DENTROPY=0x$$(echo $$n | md5sum | cut -c 1-7) -std=gnu99 -O2 --specs=picolibc.specs \
+	    -I../env/v -Imacros/scalar -T../env/v/link.ld ../env/v/entry.S ../env/v/*.c $$f -o $(CURDIR)/build/isa/$$n || exit 1; \
+	done; done
+	$(SIM) $$(for e in build/isa/*; do echo +elf=$$e; done) +maxcycles=2000000
 
 sw: $(SIM)
 	mkdir -p build/sw

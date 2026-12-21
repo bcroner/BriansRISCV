@@ -38,6 +38,8 @@ struct Outcome {
     bool is_load = false, is_store = false;
     bool amo = false, sc = false;     // AMO read-modify-write; SC (result taken from the RTL)
     uint64_t maddr = 0, mdata = 0;
+    uint64_t paddr = 0;           // physical address of a load/store/AMO
+    uint32_t inst = 0;            // the instruction fetched at pc
     unsigned msize = 0;
     uint64_t npc = 0;
     bool wrote_minstret = false;
@@ -92,7 +94,59 @@ struct Hart {
                (uint64_t(mie_bit) << 3) | (uint64_t(sie_bit) << 1);
     }
 
-    uint32_t fetch() const { return mem->in_ram(pc, 4) ? uint32_t(mem->read(pc, 4)) : 0; }
+    // ---------------- Sv39 ----------------
+    enum Acc { FETCH = 0, LOAD = 1, STORE = 2 };
+
+    // PTE flags {D,A,G,U,X,W,R,V}; Svade: hardware never sets A or D.
+    bool pte_allows(uint64_t f, int acc, unsigned ep) const {
+        if (!((f >> 6) & 1)) return false;
+        if (acc == STORE && !((f >> 7) & 1)) return false;
+        bool u = (f >> 4) & 1;
+        if (ep == 0 && !u) return false;
+        if (ep == 1 && u && (acc == FETCH || !sum)) return false;
+        if (acc == FETCH) return (f >> 3) & 1;
+        if (acc == LOAD) return ((f >> 1) & 1) || (mxr && ((f >> 3) & 1));
+        return (f >> 2) & 1;
+    }
+
+    // Translate va for an access; false means a page fault.
+    bool translate(uint64_t va, int acc, uint64_t& pa) const {
+        unsigned ep = (acc != FETCH && mprv && priv == 3) ? mpp : priv;
+        if (ep == 3 || (satp >> 60) != 8) { pa = va; return true; }
+        if (uint64_t(int64_t(va << 25) >> 25) != va) return false;
+        const uint64_t PPN = (1ULL << 44) - 1;
+        uint64_t a = (satp & PPN) << 12;
+        for (int lvl = 2; lvl >= 0; --lvl) {
+            uint64_t pa_pte = a + ((va >> (12 + 9 * lvl)) & 511) * 8;
+            uint64_t pte = mem->in_ram(pa_pte, 8) ? mem->read(pa_pte, 8) : 0;
+            bool v = pte & 1, r = (pte >> 1) & 1, w = (pte >> 2) & 1, x = (pte >> 3) & 1;
+            if (!v || (!r && w) || (pte >> 54)) return false;
+            uint64_t ppn = (pte >> 10) & PPN;
+            if (r || x) {
+                if (lvl > 0 && (ppn & ((1ULL << (9 * lvl)) - 1))) return false;   // misaligned superpage
+                if (!pte_allows(pte & 0xFF, acc, ep)) return false;
+                uint64_t m = (1ULL << (12 + 9 * lvl)) - 1;
+                pa = ((ppn << 12) & ~m) | (va & m);
+                return true;
+            }
+            if (lvl == 0 || (pte & 0xD0)) return false;   // D, A or U set on a non-leaf
+            a = ppn << 12;
+        }
+        return false;
+    }
+
+    // Fetch (with translation) and execute the instruction at pc.
+    Outcome step() const {
+        uint64_t pa;
+        if (!translate(pc, FETCH, pa)) {
+            Outcome o; o.trap = true; o.cause = 12; o.tval = pc; o.npc = pc + 4;
+            return o;
+        }
+        uint32_t in = mem->in_ram(pa, 4) ? uint32_t(mem->read(pa, 4)) : 0;
+        Outcome o = execute(in);
+        o.inst = in;
+        return o;
+    }
 
     static bool csr_exists(unsigned a) {
         switch (a) {
@@ -260,9 +314,11 @@ struct Hart {
                 unsigned n = 1u << (f3 & 3);
                 uint64_t ad = a + uint64_t(immI);
                 if (ad & (n - 1)) { o.trap = true; o.cause = 4; o.tval = ad; return o; }
-                o.is_load = true; o.maddr = ad; o.msize = n;
+                uint64_t pa;
+                if (!translate(ad, LOAD, pa)) { o.trap = true; o.cause = 13; o.tval = ad; return o; }
+                o.is_load = true; o.maddr = ad; o.paddr = pa; o.msize = n;
                 uint64_t v = 0;
-                if (mem->in_ram(ad, n)) v = mem->read(ad, n); else o.nondet = true;
+                if (mem->in_ram(pa, n)) v = mem->read(pa, n); else o.nondet = true;
                 if (!(f3 & 4) && n < 8) v = uint64_t(sx(v, 8 * n));
                 wr(v);
                 break;
@@ -272,7 +328,9 @@ struct Hart {
                 unsigned n = 1u << f3;
                 uint64_t ad = a + uint64_t(immS);
                 if (ad & (n - 1)) { o.trap = true; o.cause = 6; o.tval = ad; return o; }
-                o.is_store = true; o.maddr = ad; o.msize = n;
+                uint64_t pa;
+                if (!translate(ad, STORE, pa)) { o.trap = true; o.cause = 15; o.tval = ad; return o; }
+                o.is_store = true; o.maddr = ad; o.paddr = pa; o.msize = n;
                 o.mdata = n == 8 ? b : (b & ((1ULL << (8 * n)) - 1));
                 break;
             }
@@ -373,11 +431,15 @@ struct Hart {
                 if (!ok[f5] || (f5 == 2 && rs2 != 0)) return ill();
                 unsigned n = f3 == 2 ? 4 : 8;
                 if (a & (n - 1)) { o.trap = true; o.cause = f5 == 2 ? 4 : 6; o.tval = a; return o; }
-                o.maddr = a; o.msize = n;
+                uint64_t pa;
+                if (!translate(a, f5 == 2 ? LOAD : STORE, pa)) {
+                    o.trap = true; o.cause = f5 == 2 ? 13 : 15; o.tval = a; return o;
+                }
+                o.maddr = a; o.paddr = pa; o.msize = n;
                 uint64_t m = n == 8 ? ~0ULL : 0xFFFFFFFFULL;
                 auto ext = [&](uint64_t v) { return n == 8 ? v : uint64_t(sx(v, 32)); };
-                if (!mem->in_ram(a, n)) { o.nondet = true; o.is_load = true; wr(0); break; }
-                uint64_t old = ext(mem->read(a, n));
+                if (!mem->in_ram(pa, n)) { o.nondet = true; o.is_load = true; wr(0); break; }
+                uint64_t old = ext(mem->read(pa, n));
                 if (f5 == 2) { o.is_load = true; wr(old); break; }                 // LR
                 if (f5 == 3) { o.is_store = true; o.sc = true; o.nondet = true; o.mdata = b & m; wr(0); break; }
                 uint64_t bb = ext(b), nv;

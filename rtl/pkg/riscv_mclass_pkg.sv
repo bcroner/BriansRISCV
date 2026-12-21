@@ -63,7 +63,8 @@ package riscv_mclass_pkg;
         C_ILLEGAL = 5'd15,
         C_AMO     = 5'd16,  // LR, SC and AMOs (A extension), performed by the cluster bus
         C_SRET    = 5'd17,
-        C_SFENCE  = 5'd18   // SFENCE.VMA
+        C_SFENCE  = 5'd18,  // SFENCE.VMA
+        C_IWALK   = 5'd19   // fetch could not translate pc: walk at the ROB head, then refetch
     } uop_class_e;
 
     // AMO funct5 codes (inst[31:27])
@@ -120,6 +121,26 @@ package riscv_mclass_pkg;
         logic                     exc;        // instruction-address-misaligned
         logic [XLEN-1:0]          tval;
     } alu_wb_t;
+
+    // Sv39 access types and the leaf-PTE permission check (Svade: A and D are
+    // never set by hardware; a clear A, or a clear D on a store, faults).
+    // perm = PTE bits {D, A, G, U, X, W, R, V}; priv = effective privilege.
+    localparam logic [1:0] ACC_FETCH = 2'd0, ACC_LOAD = 2'd1, ACC_STORE = 2'd2;
+
+    /* verilator lint_off UNUSEDSIGNAL */
+    function automatic logic pte_allows(input logic [7:0] perm, input logic [1:0] acc,
+                                        input logic [1:0] priv, input logic sum, input logic mxr);
+        if (!perm[6]) return 1'b0;                                  // A
+        if (acc == ACC_STORE && !perm[7]) return 1'b0;              // D
+        if (priv == 2'd0 && !perm[4]) return 1'b0;                  // U mode needs a U page
+        if (priv == 2'd1 && perm[4] && (acc == ACC_FETCH || !sum)) return 1'b0;
+        case (acc)
+            ACC_FETCH: return perm[3];
+            ACC_LOAD:  return perm[1] || (mxr && perm[3]);
+            default:   return perm[2];
+        endcase
+    endfunction
+    /* verilator lint_on UNUSEDSIGNAL */
 
     function automatic logic is_head_only(uop_class_e c);
         return c >= C_LOAD;

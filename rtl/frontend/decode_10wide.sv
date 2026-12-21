@@ -9,6 +9,7 @@ module decode_10wide
     input  logic [31:0]             fetch_inst_i    [DECODE_WIDTH],
     input  logic [DECODE_WIDTH-1:0] fetch_pred_tk_i,
     input  logic [XLEN-1:0]         fetch_pred_tg_i [DECODE_WIDTH],
+    input  logic                    fetch_iwalk_i,   // slot 0 is a C_IWALK marker
     output decoded_uop_t            uops_o          [DECODE_WIDTH]
 );
 
@@ -189,6 +190,13 @@ module decode_10wide
             uops_o[i].pred_taken = fetch_pred_tk_i[i];
             if (uops_o[i].cls inside {C_BRANCH, C_JAL, C_JALR})
                 uops_o[i].pred_npc = fetch_pred_tg_i[i];
+        end
+
+        if (fetch_iwalk_i) begin
+            uops_o[0].cls      = C_IWALK;
+            uops_o[0].uses_rd  = 1'b0;
+            uops_o[0].uses_rs1 = 1'b0;
+            uops_o[0].uses_rs2 = 1'b0;
         end
 
         // Macro-op fusion: LUI rd, hi ; ADDI rd, rd, lo  ->  one uop rd = hi + lo

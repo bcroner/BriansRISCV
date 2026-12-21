@@ -2,7 +2,9 @@
 // ends the bundle at the first control-transfer instruction and predicts it
 // (TAGE for conditional branches, exact targets for JAL, a return-address
 // stack for returns). The bundle is held in the fetch buffer until the
-// rename stage accepts it.
+// rename stage accepts it. Bundles never cross a 4 KB page. When translation
+// is on and pc has no usable TLB entry, fetch sends a single C_IWALK marker
+// for pc and waits for the ROB to walk the page table and redirect it.
 module fetch_10wide
     import riscv_mclass_pkg::*;
 (
@@ -14,6 +16,9 @@ module fetch_10wide
     input  logic                    accept_i,        // rename consumed the fetch buffer
 
     // Instruction memory port (DECODE_WIDTH words starting at imem_addr_o)
+    output logic [XLEN-1:0]         fetch_va_o,      // virtual pc, to the TLB
+    input  logic [XLEN-1:0]         fetch_pa_i,      // its physical address
+    input  logic                    fetch_ok_i,      // translation usable (or off)
     output logic [XLEN-1:0]         imem_addr_o,
     input  logic [31:0]             imem_rdata_i    [DECODE_WIDTH],
 
@@ -28,6 +33,7 @@ module fetch_10wide
     output logic [XLEN-1:0]         fb_pc_o         [DECODE_WIDTH],
     output logic [31:0]             fb_inst_o       [DECODE_WIDTH],
     output logic [DECODE_WIDTH-1:0] fb_pred_taken_o,
+    output logic                    fb_iwalk_o,      // slot 0 is a C_IWALK marker
     output logic [XLEN-1:0]         fb_pred_npc_o   [DECODE_WIDTH]
 );
 
@@ -51,7 +57,10 @@ module fetch_10wide
         return r == 5'd1 || r == 5'd5;
     endfunction
 
-    assign imem_addr_o = pc;
+    logic iw_stall;     // a marker was sent; wait for the redirect
+
+    assign fetch_va_o  = pc;
+    assign imem_addr_o = fetch_pa_i;
 
     // PC of the first conditional branch in the bundle (predictor lookup)
     always_comb begin
@@ -66,10 +75,12 @@ module fetch_10wide
         end
     end
 
+    logic cut;
     always_comb begin
         b_valid       = '0;
         b_taken       = '0;
         next_pc       = pc + XLEN'(4 * DECODE_WIDTH);
+        cut           = 1'b0;
         ctl_found     = 1'b0;
         ctl_is_branch = 1'b0;
         ras_push      = 1'b0;
@@ -81,7 +92,11 @@ module fetch_10wide
             ins      = imem_rdata_i[i];
             ipc      = pc + XLEN'(4 * i);
             b_npc[i] = ipc + 64'd4;
-            if (!ctl_found) begin
+            if (!ctl_found && !cut && ipc[63:12] != pc[63:12]) begin
+                cut     = 1'b1;          // the bundle stops at the end of the page
+                next_pc = ipc;
+            end
+            if (!ctl_found && !cut) begin
                 b_valid[i] = 1'b1;
                 case (ins[6:0])
                     7'b1100011: begin  // conditional branch
@@ -117,6 +132,21 @@ module fetch_10wide
                 if (ctl_found) next_pc = b_npc[i];
             end
         end
+        if (iw_stall) begin
+            b_valid       = '0;
+            next_pc       = pc;
+            ctl_is_branch = 1'b0;
+            ras_push      = 1'b0;
+            ras_pop       = 1'b0;
+        end else if (!fetch_ok_i) begin
+            b_valid       = '0;
+            b_valid[0]    = 1'b1;     // the C_IWALK marker
+            b_taken       = '0;
+            next_pc       = pc;
+            ctl_is_branch = 1'b0;
+            ras_push      = 1'b0;
+            ras_pop       = 1'b0;
+        end
     end
 
     logic load;
@@ -130,6 +160,8 @@ module fetch_10wide
             ras_sp          <= '0;
             fb_valid_o      <= '0;
             fb_pred_taken_o <= '0;
+            fb_iwalk_o      <= 1'b0;
+            iw_stall        <= 1'b0;
             for (int i = 0; i < RAS_DEPTH; i++) ras[i] <= '0;
             for (int i = 0; i < DECODE_WIDTH; i++) begin
                 fb_pc_o[i]       <= '0;
@@ -139,14 +171,18 @@ module fetch_10wide
         end else if (flush_i) begin
             pc         <= redirect_pc_i;
             fb_valid_o <= '0;
+            fb_iwalk_o <= 1'b0;
+            iw_stall   <= 1'b0;
         end else if (load) begin
             logic [2:0] sp;
             pc              <= next_pc;
             fb_valid_o      <= b_valid;
             fb_pred_taken_o <= b_taken;
+            fb_iwalk_o      <= !iw_stall && !fetch_ok_i;
+            if (!iw_stall && !fetch_ok_i) iw_stall <= 1'b1;
             for (int i = 0; i < DECODE_WIDTH; i++) begin
                 fb_pc_o[i]       <= pc + XLEN'(4 * i);
-                fb_inst_o[i]     <= imem_rdata_i[i];
+                fb_inst_o[i]     <= (!fetch_ok_i) ? 32'd0 : imem_rdata_i[i];
                 fb_pred_npc_o[i] <= b_npc[i];
             end
             sp = ras_sp;
