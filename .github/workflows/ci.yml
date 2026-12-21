@@ -13,8 +13,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Verilator, device tree compiler and RISC-V toolchain
-        run: sudo apt-get update && sudo apt-get install -y verilator g++ make device-tree-compiler gcc-riscv64-unknown-elf
+      - name: Install Verilator, device tree compiler, RISC-V toolchain and picolibc
+        run: sudo apt-get update && sudo apt-get install -y verilator g++ make device-tree-compiler gcc-riscv64-unknown-elf picolibc-riscv64-unknown-elf
 
       - name: Device tree and firmware
         run: make dtb fw
@@ -28,8 +28,11 @@ jobs:
       - name: Random programs, every instruction checked against the reference ISS
         run: make random COUNT=20
 
-      - name: Official riscv-tests (rv64ui, rv64um, rv64mi)
+      - name: Official riscv-tests (physical ui um ua uc uf ud mi si, Sv39 ui um ua uc uf ud)
         run: make isa
 
-      - name: Bare-metal C on four harts
+      - name: FPU against SoftFloat
+        run: make fpu-test
+
+      - name: Directed tests (PMP, page-straddling fetch, interrupts) and bare-metal C on four harts
         run: make sw

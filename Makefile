@@ -107,6 +107,7 @@ sw: $(SIM)
 test: lint random isa sw
 
 dtb:
+	mkdir -p build
 	dtc -I dts -O dtb -o build/brians_riscv_quad.dtb dts/brians_riscv_quad.dts
 
 fw:
