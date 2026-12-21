@@ -67,7 +67,9 @@ module riscv_quad_cluster
 
     // ---------------- tiles ----------------
     logic [XLEN-1:0]      imem_addr  [NUM_CORES];
-    logic [31:0]          imem_rdata [NUM_CORES][DECODE_WIDTH];
+    logic [31:0]          imem_rdata [NUM_CORES][DECODE_WIDTH+1];
+    logic [XLEN-1:0]      imem2_addr  [NUM_CORES];
+    logic [31:0]          imem2_rdata [NUM_CORES];
     logic [NUM_CORES-1:0] t_req, t_we, t_line, t_gnt, t_amo;
     logic [4:0]           t_amo_f5 [NUM_CORES];
     logic [NUM_CORES-1:0] resv_valid;
@@ -96,6 +98,8 @@ module riscv_quad_cluster
                 .rst_n         (rst_n),
                 .imem_addr_o   (imem_addr[c]),
                 .imem_rdata_i  (imem_rdata[c]),
+                .imem2_addr_o  (imem2_addr[c]),
+                .imem2_rdata_i (imem2_rdata[c]),
                 .bus_req_o     (t_req[c]),
                 .bus_we_o      (t_we[c]),
                 .bus_line_o    (t_line[c]),
@@ -125,13 +129,18 @@ module riscv_quad_cluster
 
     // ---------------- instruction fetch ports ----------------
     always_comb begin
-        for (int i = 0; i < NUM_CORES; i++)
-            for (int j = 0; j < DECODE_WIDTH; j++) begin
+        for (int i = 0; i < NUM_CORES; i++) begin
+            logic [63:0] a2, d2;
+            for (int j = 0; j < DECODE_WIDTH + 1; j++) begin
                 logic [63:0] a, d;
                 a = imem_addr[i] + 64'(4 * j);
                 d = in_ram(a) ? mem[widx(a)] : 64'd0;
                 imem_rdata[i][j] = a[2] ? d[63:32] : d[31:0];
             end
+            a2 = imem2_addr[i];
+            d2 = in_ram(a2) ? mem[widx(a2)] : 64'd0;
+            imem2_rdata[i] = a2[2] ? d2[63:32] : d2[31:0];
+        end
     end
 
     // ---------------- bus arbitration ----------------

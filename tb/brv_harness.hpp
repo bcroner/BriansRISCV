@@ -63,6 +63,11 @@ public:
     void on_commit(int h, uint64_t pc, uint32_t inst, int rd_we, int rd, uint64_t rd_val,
                    uint64_t maddr, uint64_t mdata) {
         if (failed) return;
+        if (trace_commits) {
+            --trace_commits;
+            printf("  commit hart %d cycle %" PRIu64 " pc %016" PRIx64 " inst %08x priv %u\n", h, cycle, pc, inst,
+                   harts[unsigned(h)].priv);
+        }
         last_retire_cycle = cycle;
         iss::Hart& H = harts[unsigned(h)];
         char buf[512];
@@ -114,8 +119,16 @@ public:
         ++res.retired;
     }
 
+    unsigned trace_traps = 0;   // +traps=N: print the first N traps
+    unsigned trace_commits = 0; // +commits=N: print the first N retired instructions
+
     void on_trap(int h, uint64_t cause, uint64_t epc, uint64_t tval) {
         if (failed) return;
+        if (trace_traps) {
+            --trace_traps;
+            printf("  trap hart %d cycle %" PRIu64 " cause %" PRIx64 " epc %016" PRIx64 " tval %016" PRIx64 "\n",
+                   h, cycle, cause, epc, tval);
+        }
         last_retire_cycle = cycle;
         iss::Hart& H = harts[unsigned(h)];
         char buf[512];

@@ -1,4 +1,4 @@
-// BriansRISCV M-Class core: superscalar out-of-order RV64IMA + Zicsr + Zifencei, M/S/U modes.
+// BriansRISCV M-Class core: superscalar out-of-order RV64IMAC + Zicsr + Zifencei, M/S/U modes, Sv39.
 //
 //   fetch (TAGE + RAS) -> fetch buffer -> decode + rename + dispatch
 //     -> issue queue -> NUM_ALU ALU pipes / multiply-divide unit
@@ -13,9 +13,13 @@ module riscv_mclass_top
     input  logic                    rst_n,
     input  logic [XLEN-1:0]         hart_id_i,
 
-    // Instruction port: DECODE_WIDTH words starting at imem_addr_o
+    // Instruction ports: DECODE_WIDTH + 1 words starting at imem_addr_o (word
+    // aligned), and one word at imem2_addr_o (the upper half of a 32-bit
+    // instruction that crosses a page)
     output logic [XLEN-1:0]         imem_addr_o,
-    input  logic [31:0]             imem_rdata_i   [DECODE_WIDTH],
+    input  logic [31:0]             imem_rdata_i   [DECODE_WIDTH+1],
+    output logic [XLEN-1:0]         imem2_addr_o,
+    input  logic [31:0]             imem2_rdata_i,
 
     // Data port (to the L1 data cache)
     output logic                    dreq_o,
@@ -52,13 +56,13 @@ module riscv_mclass_top
     logic [1:0]  priv, mpp;
     logic        sfence, mprv, sum, mxr;
     logic [63:0] satp;
-    wire unused_xlat = &{1'b0, mpp, sfence, mprv, satp};
+    wire unused_xlat = &{1'b0, mpp, sfence, mprv, satp, first_is32};
 
     // Sv39 TLB: port a translates fetch, port b the ROB head
-    logic [XLEN-1:0] fetch_va, fetch_pa;
-    logic            fetch_ok, ia_hit, ib_hit, t_fill, t_flush;
-    logic [43:0]     ia_ppn, ib_ppn, t_fill_ppn;
-    logic [7:0]      ia_perm, ib_perm, t_fill_perm;
+    logic [XLEN-1:0] fetch_va, fetch_pa, fetch_va2, fetch_pa2;
+    logic            fetch_ok, fetch_ok2, first_is32, ia_hit, ic_hit, ib_hit, t_fill, t_flush;
+    logic [43:0]     ia_ppn, ic_ppn, ib_ppn, t_fill_ppn;
+    logic [7:0]      ia_perm, ic_perm, ib_perm, t_fill_perm;
     logic [63:0]     ib_va, t_fill_va;
     logic [1:0]      t_fill_lvl;
     logic            fb_iwalk;
@@ -71,6 +75,10 @@ module riscv_mclass_top
         .a_hit_o    (ia_hit),
         .a_ppn_o    (ia_ppn),
         .a_perm_o   (ia_perm),
+        .c_va_i     (fetch_va2),
+        .c_hit_o    (ic_hit),
+        .c_ppn_o    (ic_ppn),
+        .c_perm_o   (ic_perm),
         .b_va_i     (ib_va),
         .b_hit_o    (ib_hit),
         .b_ppn_o    (ib_ppn),
@@ -85,31 +93,49 @@ module riscv_mclass_top
     // fetch translation: on in S and U when satp.MODE is Sv39 (MPRV does not apply)
     logic [127:0]     pmp_cfg;
     logic [16*54-1:0] pmp_addr;
-    logic             pmp_one_ok, pmp_all_ok, fetch_one;
+    logic             pmp_one_ok, pmp_two_ok, pmp_all_ok, fetch_one;
     logic [12:0]      fetch_len;
 
+    // Each 16-bit parcel is translated and PMP-checked on its own: the parcel
+    // at pc, and the one at pc + 2 (in the next page when pc ends a page).
     always_comb begin
-        logic xl;
+        logic xl, xpage;
         xl        = (satp[63:60] == 4'd8) && (priv != 2'd3);
+        xpage     = fetch_va[11:1] == 11'h7FF;
         fetch_pa  = xl ? {8'd0, ia_ppn, fetch_va[11:0]} : fetch_va;
+        fetch_pa2 = (xl && xpage) ? {8'd0, ic_ppn, fetch_va2[11:0]} : fetch_pa + 64'd2;
         fetch_len = (13'd4096 - {1'b0, fetch_pa[11:0]} < 13'(4 * DECODE_WIDTH))
                     ? 13'd4096 - {1'b0, fetch_pa[11:0]} : 13'(4 * DECODE_WIDTH);
     end
 
     always_comb begin
-        logic xl;
+        logic xl, xpage;
         xl        = (satp[63:60] == 4'd8) && (priv != 2'd3);
+        xpage     = fetch_va[11:1] == 11'h7FF;
         fetch_ok  = pmp_one_ok &&
                     (!xl || (fetch_va[63:39] == {25{fetch_va[38]}} && ia_hit &&
                              pte_allows(ia_perm, ACC_FETCH, priv, sum, mxr)));
+        fetch_ok2 = pmp_two_ok &&
+                    (!xl || !xpage || (fetch_va2[63:39] == {25{fetch_va2[38]}} && ic_hit &&
+                                       pte_allows(ic_perm, ACC_FETCH, priv, sum, mxr)));
         fetch_one = !pmp_all_ok;   // the bundle straddles a PMP region: fetch one at a time
     end
+
+    pmp_check u_pmp_two (
+        .cfg_i (pmp_cfg),
+        .addr_i(pmp_addr),
+        .pa_i  (fetch_pa2),
+        .len_i (13'd2),
+        .priv_i(priv),
+        .acc_i (ACC_FETCH),
+        .ok_o  (pmp_two_ok)
+    );
 
     pmp_check u_pmp_one (
         .cfg_i (pmp_cfg),
         .addr_i(pmp_addr),
         .pa_i  (fetch_pa),
-        .len_i (13'd4),
+        .len_i (13'd2),
         .priv_i(priv),
         .acc_i (ACC_FETCH),
         .ok_o  (pmp_one_ok)
@@ -126,7 +152,9 @@ module riscv_mclass_top
     );
 
     // fetch
-    logic [DECODE_WIDTH-1:0] fb_valid, fb_pred_taken;
+    logic [DECODE_WIDTH-1:0] fb_valid, fb_pred_taken, fb_isc;
+    logic [15:0]             fb_craw [DECODE_WIDTH];
+    logic [XLEN-1:0]         fb_iwalk_va;
     logic [XLEN-1:0]         fb_pc [DECODE_WIDTH];
     logic [31:0]             fb_inst [DECODE_WIDTH];
     logic [XLEN-1:0]         fb_pred_npc [DECODE_WIDTH];
@@ -195,11 +223,17 @@ module riscv_mclass_top
         .redirect_pc_i  (redirect_pc),
         .accept_i       (accept),
         .fetch_va_o     (fetch_va),
+        .fetch_va2_o    (fetch_va2),
         .fetch_pa_i     (fetch_pa),
+        .fetch_pa2_i    (fetch_pa2),
         .fetch_ok_i     (fetch_ok),
+        .fetch_ok2_i    (fetch_ok2),
         .fetch_one_i    (fetch_one),
         .imem_addr_o    (imem_addr_o),
         .imem_rdata_i   (imem_rdata_i),
+        .imem2_addr_o   (imem2_addr_o),
+        .imem2_rdata_i  (imem2_rdata_i),
+        .first_is32_o   (first_is32),
         .bp_pc_o        (bp_pc),
         .bp_taken_i     (bp_taken),
         .bp_spec_valid_o(bp_spec_valid),
@@ -208,7 +242,10 @@ module riscv_mclass_top
         .fb_pc_o        (fb_pc),
         .fb_inst_o      (fb_inst),
         .fb_pred_taken_o(fb_pred_taken),
+        .fb_isc_o       (fb_isc),
+        .fb_craw_o      (fb_craw),
         .fb_iwalk_o     (fb_iwalk),
+        .fb_iwalk_va_o  (fb_iwalk_va),
         .fb_pred_npc_o  (fb_pred_npc)
     );
 
@@ -231,7 +268,10 @@ module riscv_mclass_top
         .fetch_inst_i   (fb_inst),
         .fetch_pred_tk_i(fb_pred_taken),
         .fetch_pred_tg_i(fb_pred_npc),
+        .fetch_isc_i    (fb_isc),
+        .fetch_craw_i   (fb_craw),
         .fetch_iwalk_i  (fb_iwalk),
+        .fetch_iwalk_va_i(fb_iwalk_va),
         .uops_o         (dec_uops)
     );
 

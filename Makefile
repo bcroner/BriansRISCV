@@ -21,7 +21,7 @@ SEED    ?= 1
 COUNT   ?= 20
 ITEMS   ?= 400
 RVGCC   ?= riscv64-unknown-elf-gcc
-RVFLAGS := -march=rv64ima_zicsr_zifencei -mabi=lp64 -mcmodel=medany -static -nostdlib -nostartfiles
+RVFLAGS := -march=rv64imac_zicsr_zifencei -mabi=lp64 -mcmodel=medany -static -nostdlib -nostartfiles
 RVTESTS_COMMIT := d11abcf43810c3f3abcb3e033d4b7de165cd07e7
 # optional features this core does not implement: debug triggers, misaligned access in hardware
 ISA_SKIP := rv64mi-p-breakpoint rv64ui-p-ma_data rv64ui-v-ma_data
@@ -49,13 +49,13 @@ build/riscv-tests:
 
 isa: $(SIM) build/riscv-tests
 	mkdir -p build/isa
-	cd build/riscv-tests/isa && for s in rv64ui rv64um rv64ua rv64mi rv64si; do for f in $$s/*.S; do \
+	cd build/riscv-tests/isa && for s in rv64ui rv64um rv64ua rv64uc rv64mi rv64si; do for f in $$s/*.S; do \
 	  n=$$s-p-$$(basename $$f .S); case " $(ISA_SKIP) " in *" $$n "*) continue;; esac; \
 	  $(RVGCC) $(RVFLAGS) -fvisibility=hidden -I../env/p -Imacros/scalar -T../env/p/link.ld $$f -o $(CURDIR)/build/isa/$$n || exit 1; \
 	done; done
-	cd build/riscv-tests/isa && for s in rv64ui rv64um rv64ua; do for f in $$s/*.S; do \
+	cd build/riscv-tests/isa && for s in rv64ui rv64um rv64ua rv64uc; do for f in $$s/*.S; do \
 	  n=$$s-v-$$(basename $$f .S); case " $(ISA_SKIP) " in *" $$n "*) continue;; esac; \
-	  $(RVGCC) $(subst rv64ima_,rv64imafd_,$(RVFLAGS)) -fvisibility=hidden -DENTROPY=0x$$(echo $$n | md5sum | cut -c 1-7) -std=gnu99 -O2 --specs=picolibc.specs \
+	  $(RVGCC) $(subst rv64imac_,rv64imafdc_,$(RVFLAGS)) -fvisibility=hidden -DENTROPY=0x$$(echo $$n | md5sum | cut -c 1-7) -std=gnu99 -O2 --specs=picolibc.specs \
 	    -I../env/v -Imacros/scalar -T../env/v/link.ld ../env/v/entry.S ../env/v/*.c $$f -o $(CURDIR)/build/isa/$$n || exit 1; \
 	done; done
 	$(SIM) $$(for e in build/isa/*; do echo +elf=$$e; done) +maxcycles=2000000
@@ -64,7 +64,8 @@ sw: $(SIM)
 	mkdir -p build/sw
 	$(RVGCC) $(RVFLAGS) -O2 -ffreestanding -Wl,--no-warn-rwx-segments -T sw/link.ld sw/crt0.S sw/smp_demo.c -o build/sw/smp_demo.elf
 	$(RVGCC) $(RVFLAGS) -Wl,--no-warn-rwx-segments -T sw/link.ld sw/pmp_test.S -o build/sw/pmp_test.elf
-	$(SIM) +elf=build/sw/pmp_test.elf +elf=build/sw/smp_demo.elf +maxcycles=20000000
+	$(RVGCC) $(RVFLAGS) -Wl,--no-warn-rwx-segments -T sw/link.ld sw/xpage_test.S -o build/sw/xpage_test.elf
+	$(SIM) +elf=build/sw/pmp_test.elf +elf=build/sw/xpage_test.elf +elf=build/sw/smp_demo.elf +maxcycles=20000000
 
 test: lint random isa sw
 

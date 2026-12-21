@@ -11,7 +11,9 @@ module riscv_soc_tile
 
     // Instruction fetch port
     output logic [XLEN-1:0]         imem_addr_o,
-    input  logic [31:0]             imem_rdata_i   [DECODE_WIDTH],
+    input  logic [31:0]             imem_rdata_i   [DECODE_WIDTH+1],
+    output logic [XLEN-1:0]         imem2_addr_o,
+    input  logic [31:0]             imem2_rdata_i,
 
     // Cluster bus
     output logic                    bus_req_o,
@@ -55,6 +57,8 @@ module riscv_soc_tile
         .hart_id_i     (64'(CORE_HART_ID)),
         .imem_addr_o   (imem_addr_o),
         .imem_rdata_i  (imem_rdata_i),
+        .imem2_addr_o  (imem2_addr_o),
+        .imem2_rdata_i (imem2_rdata_i),
         .dreq_o        (dreq),
         .dwe_o         (dwe),
         .daddr_o       (daddr),

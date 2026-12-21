@@ -1,4 +1,4 @@
-// Parallel RV64IMA + Zicsr + Zifencei decoder with LUI+ADDI macro-op fusion.
+// Parallel RV64IMAC + Zicsr + Zifencei decoder with LUI+ADDI macro-op fusion.
 // Purely combinational: the rename stage decodes the fetch buffer in the
 // same cycle it renames it.
 module decode_10wide
@@ -9,7 +9,10 @@ module decode_10wide
     input  logic [31:0]             fetch_inst_i    [DECODE_WIDTH],
     input  logic [DECODE_WIDTH-1:0] fetch_pred_tk_i,
     input  logic [XLEN-1:0]         fetch_pred_tg_i [DECODE_WIDTH],
+    input  logic [DECODE_WIDTH-1:0] fetch_isc_i,     // 16-bit instruction (already expanded)
+    input  logic [15:0]             fetch_craw_i    [DECODE_WIDTH],
     input  logic                    fetch_iwalk_i,   // slot 0 is a C_IWALK marker
+    input  logic [XLEN-1:0]         fetch_iwalk_va_i,
     output decoded_uop_t            uops_o          [DECODE_WIDTH]
 );
 
@@ -188,6 +191,9 @@ module decode_10wide
             uops_o[i]            = decode_one(fetch_pc_i[i], fetch_inst_i[i]);
             uops_o[i].valid      = fetch_valid_i[i];
             uops_o[i].pred_taken = fetch_pred_tk_i[i];
+            uops_o[i].is_c       = fetch_isc_i[i];
+            uops_o[i].craw       = fetch_craw_i[i];
+            if (fetch_isc_i[i]) uops_o[i].pred_npc = fetch_pc_i[i] + 64'd2;
             if (uops_o[i].cls inside {C_BRANCH, C_JAL, C_JALR})
                 uops_o[i].pred_npc = fetch_pred_tg_i[i];
         end
@@ -197,11 +203,13 @@ module decode_10wide
             uops_o[0].uses_rd  = 1'b0;
             uops_o[0].uses_rs1 = 1'b0;
             uops_o[0].uses_rs2 = 1'b0;
+            uops_o[0].imm      = fetch_iwalk_va_i;
         end
 
         // Macro-op fusion: LUI rd, hi ; ADDI rd, rd, lo  ->  one uop rd = hi + lo
         for (int i = 0; i < DECODE_WIDTH - 1; i++) begin
             if (uops_o[i].valid && uops_o[i+1].valid && !uops_o[i].fused &&
+                !uops_o[i].is_c && !uops_o[i+1].is_c &&
                 uops_o[i].inst[6:0] == 7'b0110111 && uops_o[i].uses_rd &&
                 uops_o[i+1].inst[6:0] == 7'b0010011 && uops_o[i+1].funct3 == 3'b000 &&
                 uops_o[i+1].rd == uops_o[i].rd && uops_o[i+1].rs1 == uops_o[i].rd) begin

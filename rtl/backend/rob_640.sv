@@ -126,6 +126,8 @@ module rob_640
         logic [XLEN-1:0]          npc;
         logic [XLEN-1:0]          pc;
         logic [31:0]              inst;
+        logic                     is_c;
+        logic [15:0]              craw;
         logic                     fused;
         logic [31:0]              inst2;
         uop_class_e               cls;
@@ -158,7 +160,7 @@ module rob_640
 
     // RV64IMASU
     localparam logic [63:0] MISA = (64'd2 << 62) | (64'd1 << 0) | (64'd1 << 8) | (64'd1 << 12) |
-                                   (64'd1 << 18) | (64'd1 << 20);
+                                   (64'd1 << 18) | (64'd1 << 20) | (64'd1 << 2);   // ... and C
     localparam logic [63:0] MEDELEG_MASK = 64'hB3FF;   // all but ecall-from-M and reserved codes
     localparam logic [63:0] MIDELEG_MASK = 64'h222;    // SSI, STI, SEI
     localparam logic [63:0] MIE_MASK     = 64'hAAA;
@@ -334,7 +336,7 @@ module rob_640
     // does not appear to loop back into its own lookup)
     always_comb begin
         hd       = rob[head];
-        hd_va    = (hd.cls == C_IWALK) ? hd.pc : hd.result;
+        hd_va    = hd.result;   // the address a C_IWALK marker walks is kept in result
         tlb_va_o = hd_va;
     end
 
@@ -344,7 +346,7 @@ module rob_640
         hd_ep    = (hd.cls != C_IWALK && st_mprv && priv == PRV_M) ? st_mpp : priv;
         hd_xlat  = (csr_satp[63:60] == 4'd8) && (hd_ep != PRV_M);
         hd_pa    = hd_xlat ? {8'd0, tlb_ppn_i, hd_va[11:0]} : hd_va;
-        hd_len   = (hd.cls == C_IWALK) ? 13'd4 : (13'd1 << hd.funct3[1:0]);
+        hd_len   = (hd.cls == C_IWALK) ? 13'd2 : (13'd1 << hd.funct3[1:0]);
     end
 
     always_comb begin
@@ -548,12 +550,12 @@ module rob_640
                                 trap       = 1'b1;
                                 trap_cause = 64'd12;
                                 trap_epc   = e.pc;
-                                trap_tval  = e.pc;
+                                trap_tval  = e.result;
                             end else if (hd_xlat && w_afault || (xl_ready && !pm_ok_hd)) begin
                                 trap       = 1'b1;                // instruction access fault
                                 trap_cause = 64'd1;
                                 trap_epc   = e.pc;
-                                trap_tval  = e.pc;
+                                trap_tval  = e.result;
                             end else if (xl_ready) begin
                                 flush_o       = 1'b1;     // translation now in the TLB: refetch
                                 redirect_pc_o = e.pc;
@@ -606,7 +608,7 @@ module rob_640
                         C_FENCEI: begin
                             cm_valid_o[i] = 1'b1;
                             flush_o       = 1'b1;
-                            redirect_pc_o = e.pc + 64'd4;
+                            redirect_pc_o = e.pc + (e.is_c ? 64'd2 : 64'd4);
                             stop          = 1'b1;
                         end
                         C_FENCE: begin
@@ -727,6 +729,9 @@ module rob_640
                     n         = '0;
                     n.pc      = u.pc;
                     n.inst    = u.inst;
+                    n.is_c    = u.is_c;
+                    n.craw    = u.craw;
+                    if (u.cls == C_IWALK) n.result = u.imm;
                     n.fused   = u.fused;
                     n.inst2   = u.inst2;
                     n.cls     = u.cls;
@@ -735,13 +740,13 @@ module rob_640
                     n.has_rd  = u.uses_rd;
                     n.prd     = disp_prd_i[i];
                     n.old_prd = disp_old_prd_i[i];
-                    n.npc     = u.pc + 64'd4;
+                    n.npc     = u.pc + (u.is_c ? 64'd2 : 64'd4);
                     n.done    = u.cls inside {C_ECALL, C_EBREAK, C_MRET, C_SRET, C_SFENCE, C_FENCE, C_FENCEI,
                                                   C_WFI, C_ILLEGAL, C_IWALK};
                     if (u.cls == C_ILLEGAL) begin
                         n.exc   = 1'b1;
                         n.cause = 4'd2;
-                        n.tval  = {32'd0, u.inst};
+                        n.tval  = u.is_c ? {48'd0, u.craw} : {32'd0, u.inst};
                     end
                     rob[disp_rob_idx_o[i]] <= n;
                     n_disp = n_disp + 1;
@@ -825,12 +830,12 @@ module rob_640
                     12'h30A: csr_menvcfg_fiom <= csr_wval[0];
                     12'h10A: csr_senvcfg_fiom <= csr_wval[0];
                     12'h340: csr_mscratch <= csr_wval;
-                    12'h341: csr_mepc     <= {csr_wval[63:2], 2'b00};
+                    12'h341: csr_mepc     <= {csr_wval[63:1], 1'b0};
                     12'h342: csr_mcause   <= csr_wval;
                     12'h343: csr_mtval    <= csr_wval;
                     12'h344: csr_mip_sw   <= csr_wval & MIP_SW_MASK;
                     12'h140: csr_sscratch <= csr_wval;
-                    12'h141: csr_sepc     <= {csr_wval[63:2], 2'b00};
+                    12'h141: csr_sepc     <= {csr_wval[63:1], 1'b0};
                     12'h142: csr_scause   <= csr_wval;
                     12'h143: csr_stval    <= csr_wval;
                     12'h144: csr_mip_sw   <= (csr_mip_sw & ~(csr_mideleg & 64'h2)) | (csr_wval & csr_mideleg & 64'h2);
@@ -894,7 +899,8 @@ module rob_640
                                    {{32{e.inst[31]}}, e.inst[31:12], 12'd0}, 0, 0);
                         brv_commit(int'(hart_id_i), e.pc + 64'd4, e.inst2, 1, int'(e.rd), cm_value[i], 0, 0);
                     end else begin
-                        brv_commit(int'(hart_id_i), e.pc, e.inst, e.has_rd ? 1 : 0, int'(e.rd), cm_value[i],
+                        brv_commit(int'(hart_id_i), e.pc, e.is_c ? {16'd0, e.craw} : e.inst,
+                                   e.has_rd ? 1 : 0, int'(e.rd), cm_value[i],
                                    (e.cls inside {C_LOAD, C_STORE, C_AMO}) ? e.result : 64'd0,
                                    (e.cls inside {C_STORE, C_AMO}) ? e.sdata : 64'd0);
                     end

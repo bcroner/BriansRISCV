@@ -39,6 +39,7 @@ int main(int argc, char** argv) {
     unsigned count = 1, items = 300;
     uint64_t max_cycles = 2000000;
     bool verbose = false;
+    unsigned trace_traps = 0, trace_commits = 0;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a.rfind("+elf=", 0) == 0) elfs.push_back(a.substr(5));
@@ -47,6 +48,8 @@ int main(int argc, char** argv) {
         else if (a.rfind("+items=", 0) == 0) items = unsigned(std::stoul(a.substr(7)));
         else if (a.rfind("+maxcycles=", 0) == 0) max_cycles = std::stoull(a.substr(11));
         else if (a == "+verbose") verbose = true;
+        else if (a.rfind("+traps=", 0) == 0) trace_traps = unsigned(std::stoul(a.substr(7)));
+        else if (a.rfind("+commits=", 0) == 0) trace_commits = unsigned(std::stoul(a.substr(9)));
     }
     if (elfs.empty() && seed < 0) seed = 1;
 
@@ -56,6 +59,8 @@ int main(int argc, char** argv) {
     for (auto& e : elfs) {
         Harness H(BRV_NUM_CORES);
         H.verbose = verbose;
+        H.trace_traps = trace_traps;
+        H.trace_commits = trace_commits;
         uint64_t tohost = 0;
         if (!H.load_elf(e, tohost)) { printf("cannot load %s\n", e.c_str()); return 2; }
         RunResult r = run_image(H, tohost, max_cycles);

@@ -2,7 +2,7 @@
 //
 // Each hart gets its own code region with a random body of ALU, multiply /
 // divide, load / store (private and shared data), CSR, branch, jump, call /
-// return, counted-loop, trap-raising (ecall, ebreak, illegal, misaligned)
+// return, counted-loop, trap-raising (ecall, ebreak, illegal, misaligned data)
 // and interrupt-raising (timer, cross-hart software interrupt) sequences.
 // A trap handler skips the faulting instruction and silences interrupts.
 // When every hart is done, hart 0 writes the test finisher.
@@ -224,11 +224,12 @@ public:
             size_t at = P.emit(J(0, rds[r(4)]));
             block(P, hart, 1 + unsigned(r(4)));
             P.patch_jal(at, P.code.size());
-        } else if (k < 88) {                            // AUIPC + JALR over a block (sometimes misaligned)
+        } else if (k < 88) {                            // AUIPC + JALR over a block (sometimes with bit 0 set)
             unsigned n = 1 + unsigned(r(4));
             int32_t off = int32_t(8 + 4 * n);
-            if (p(10)) off += 2;                        // instruction-address-misaligned trap
-            else if (p(10)) off += 1;                   // bit 0 is ignored
+            // No misaligned variant: with the C extension any 2-byte aligned target is legal
+            // and jalr clears bit 0, so instruction-address-misaligned cannot occur.
+            if (p(10)) off += 1;                        // bit 0 is ignored
             static const unsigned rds[] = {0, 1, 5, 9};
             P.emit(U(0, 27, 0x17));
             P.emit(I(off, 27, 0, rds[r(4)], 0x67));

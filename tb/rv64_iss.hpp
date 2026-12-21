@@ -84,7 +84,7 @@ struct Hart {
     uint64_t mcycle_shadow = 0;  // last value seen from the RTL
 
     static constexpr uint64_t MISA = (2ULL << 62) | (1ULL << 0) | (1ULL << 8) | (1ULL << 12) |
-                                     (1ULL << 18) | (1ULL << 20);
+                                     (1ULL << 18) | (1ULL << 20) | (1ULL << 2);
     static constexpr uint64_t SSTATUS_MASK = 0x00000003000C0122ULL;
 
     uint64_t mstatus() const {
@@ -166,16 +166,121 @@ struct Hart {
         return XL_PAGE;
     }
 
-    // Fetch (with translation) and execute the instruction at pc.
+    // RV64C: the 32-bit equivalent of a 16-bit instruction, or 0 (illegal).
+    static uint32_t c_expand(uint32_t c) {
+        auto b = [&](unsigned hi, unsigned lo) { return (c >> lo) & ((1u << (hi - lo + 1)) - 1); };
+        auto bit = [&](unsigned n) { return (c >> n) & 1; };
+        auto R = [](unsigned f7, unsigned rs2, unsigned rs1, unsigned f3, unsigned rd, unsigned op) {
+            return (f7 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op; };
+        auto I = [](int32_t imm, unsigned rs1, unsigned f3, unsigned rd, unsigned op) {
+            return (uint32_t(imm & 0xFFF) << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op; };
+        auto S = [](int32_t imm, unsigned rs2, unsigned rs1, unsigned f3, unsigned op) {
+            uint32_t u = uint32_t(imm) & 0xFFF;
+            return ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | ((u & 31) << 7) | op; };
+        auto B = [](int32_t off, unsigned rs2, unsigned rs1, unsigned f3) {
+            uint32_t u = uint32_t(off);
+            return (((u >> 12) & 1) << 31) | (((u >> 5) & 63) << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) |
+                   (((u >> 1) & 15) << 8) | (((u >> 11) & 1) << 7) | 0x63; };
+        auto J = [](int32_t off, unsigned rd) {
+            uint32_t u = uint32_t(off);
+            return (((u >> 20) & 1) << 31) | (((u >> 1) & 0x3FF) << 21) | (((u >> 11) & 1) << 20) |
+                   (((u >> 12) & 0xFF) << 12) | (rd << 7) | 0x6F; };
+        auto sext = [](uint32_t v, unsigned bits) { return int32_t(v << (32 - bits)) >> (32 - bits); };
+        unsigned rd = b(11, 7), rs2 = b(6, 2), rdp = 8 + b(4, 2), rs1p = 8 + b(9, 7);
+        int32_t imm6 = sext((bit(12) << 5) | b(6, 2), 6);
+        unsigned q = c & 3, f = b(15, 13);
+        if (q == 0) {
+            switch (f) {
+                case 0: { unsigned u = (b(10, 7) << 6) | (b(12, 11) << 4) | (bit(5) << 3) | (bit(6) << 2);
+                          return u ? I(int32_t(u), 2, 0, rdp, 0x13) : 0; }
+                case 2: return I(int32_t((bit(5) << 6) | (b(12, 10) << 3) | (bit(6) << 2)), rs1p, 2, rdp, 0x03);
+                case 3: return I(int32_t((b(6, 5) << 6) | (b(12, 10) << 3)), rs1p, 3, rdp, 0x03);
+                case 6: return S(int32_t((bit(5) << 6) | (b(12, 10) << 3) | (bit(6) << 2)), rdp, rs1p, 2, 0x23);
+                case 7: return S(int32_t((b(6, 5) << 6) | (b(12, 10) << 3)), rdp, rs1p, 3, 0x23);
+                default: return 0;   // reserved, C.FLD, C.FSD
+            }
+        }
+        if (q == 1) {
+            switch (f) {
+                case 0: return I(imm6, rd, 0, rd, 0x13);
+                case 1: return rd ? I(imm6, rd, 0, rd, 0x1B) : 0;
+                case 2: return I(imm6, 0, 0, rd, 0x13);
+                case 3:
+                    if (rd == 2) {
+                        int32_t n = sext((bit(12) << 9) | (b(4, 3) << 7) | (bit(5) << 6) | (bit(2) << 5) | (bit(6) << 4), 10);
+                        return n ? I(n, 2, 0, 2, 0x13) : 0;
+                    }
+                    if (!imm6) return 0;
+                    return (uint32_t(imm6) << 12) | (rd << 7) | 0x37;
+                case 4: {
+                    unsigned sh = (bit(12) << 5) | b(6, 2);
+                    switch (b(11, 10)) {
+                        case 0: return I(int32_t(sh), rs1p, 5, rs1p, 0x13);
+                        case 1: return I(int32_t(0x400 | sh), rs1p, 5, rs1p, 0x13);
+                        case 2: return I(imm6, rs1p, 7, rs1p, 0x13);
+                        default: {
+                            unsigned k = (bit(12) << 2) | b(6, 5), r2 = 8 + b(4, 2);
+                            static const unsigned f3[] = {0, 4, 6, 7, 0, 0};
+                            if (k == 0) return R(0x20, r2, rs1p, 0, rs1p, 0x33);
+                            if (k < 4)  return R(0, r2, rs1p, f3[k], rs1p, 0x33);
+                            if (k == 4) return R(0x20, r2, rs1p, 0, rs1p, 0x3B);
+                            if (k == 5) return R(0, r2, rs1p, 0, rs1p, 0x3B);
+                            return 0;
+                        }
+                    }
+                }
+                case 5: return J(sext((bit(12) << 11) | (bit(8) << 10) | (b(10, 9) << 8) | (bit(6) << 7) | (bit(7) << 6) |
+                                      (bit(2) << 5) | (bit(11) << 4) | (b(5, 3) << 1), 12), 0);
+                default: {
+                    int32_t off = sext((bit(12) << 8) | (b(6, 5) << 6) | (bit(2) << 5) | (b(11, 10) << 3) | (b(4, 3) << 1), 9);
+                    return B(off, 0, rs1p, f == 6 ? 0 : 1);
+                }
+            }
+        }
+        if (q == 2) {
+            switch (f) {
+                case 0: return I(int32_t((bit(12) << 5) | b(6, 2)), rd, 1, rd, 0x13);
+                case 2: return rd ? I(int32_t((b(3, 2) << 6) | (bit(12) << 5) | (b(6, 4) << 2)), 2, 2, rd, 0x03) : 0;
+                case 3: return rd ? I(int32_t((b(4, 2) << 6) | (bit(12) << 5) | (b(6, 5) << 3)), 2, 3, rd, 0x03) : 0;
+                case 4:
+                    if (!bit(12)) {
+                        if (!rs2) return rd ? I(0, rd, 0, 0, 0x67) : 0;      // C.JR
+                        return R(0, rs2, 0, 0, rd, 0x33);                    // C.MV
+                    }
+                    if (!rd && !rs2) return 0x00100073;                       // C.EBREAK
+                    if (!rs2) return I(0, rd, 0, 1, 0x67);                   // C.JALR
+                    return R(0, rs2, rd, 0, rd, 0x33);                       // C.ADD
+                case 6: return S(int32_t((b(8, 7) << 6) | (b(12, 9) << 2)), rs2, 2, 2, 0x23);
+                case 7: return S(int32_t((b(9, 7) << 6) | (b(12, 10) << 3)), rs2, 2, 3, 0x23);
+                default: return 0;   // C.FLDSP, C.FSDSP
+            }
+        }
+        return 0;
+    }
+
+    // Fetch (with translation) and execute the instruction at pc. Each 16-bit
+    // parcel is translated and PMP-checked on its own; a fault on the upper
+    // parcel reports pc + 2.
     Outcome step() const {
-        uint64_t pa;
-        Xlat x = translate(pc, FETCH, pa, 4);
-        if (x != XL_OK) {
-            Outcome o; o.trap = true; o.cause = x == XL_PAGE ? 12 : 1; o.tval = pc; o.npc = pc + 4;
+        auto fault = [&](Xlat x, uint64_t va) {
+            Outcome o; o.trap = true; o.cause = x == XL_PAGE ? 12 : 1; o.tval = va; o.npc = pc + 2;
+            return o;
+        };
+        uint64_t pa, pa2;
+        Xlat x = translate(pc, FETCH, pa, 2);
+        if (x != XL_OK) return fault(x, pc);
+        uint32_t lo = mem->in_ram(pa, 2) ? uint32_t(mem->read(pa, 2)) : 0;
+        if ((lo & 3) != 3) {
+            Outcome o = execute(c_expand(lo), 2);
+            if (o.trap && o.cause == 2) o.tval = lo;     // illegal: tval is the 16-bit encoding
+            o.inst = lo;
             return o;
         }
-        uint32_t in = mem->in_ram(pa, 4) ? uint32_t(mem->read(pa, 4)) : 0;
-        Outcome o = execute(in);
+        x = translate(pc + 2, FETCH, pa2, 2);
+        if (x != XL_OK) return fault(x, pc + 2);
+        uint32_t hi = mem->in_ram(pa2, 2) ? uint32_t(mem->read(pa2, 2)) : 0;
+        uint32_t in = lo | (hi << 16);
+        Outcome o = execute(in, 4);
         o.inst = in;
         return o;
     }
@@ -275,12 +380,12 @@ struct Hart {
             case 0x30A: menvcfg = v & 1; break;
             case 0x10A: senvcfg = v & 1; break;
             case 0x340: mscratch = v; break;
-            case 0x341: mepc = v & ~3ULL; break;
+            case 0x341: mepc = v & ~1ULL; break;
             case 0x342: mcause = v; break;
             case 0x343: mtval = v; break;
             case 0x344: mip_sw = v & 0x222; break;
             case 0x140: sscratch = v; break;
-            case 0x141: sepc = v & ~3ULL; break;
+            case 0x141: sepc = v & ~1ULL; break;
             case 0x142: scause = v; break;
             case 0x143: stval = v; break;
             case 0x144: mip_sw = (mip_sw & ~(mideleg & 2)) | (v & mideleg & 2); break;
@@ -306,9 +411,9 @@ struct Hart {
     }
 
     // Execute the instruction at pc without committing architectural state.
-    Outcome execute(uint32_t in) const {
+    Outcome execute(uint32_t in, unsigned ilen = 4) const {
         Outcome o;
-        o.npc = pc + 4;
+        o.npc = pc + ilen;
         auto ill = [&]() { o.trap = true; o.cause = 2; o.tval = in; return o; };
         unsigned op = in & 0x7F, rd = (in >> 7) & 31, f3 = (in >> 12) & 7, rs1 = (in >> 15) & 31,
                  rs2 = (in >> 20) & 31, f7 = in >> 25;
@@ -323,7 +428,7 @@ struct Hart {
         auto wr = [&](uint64_t v) { o.rd_we = rd != 0; o.rd = rd; o.rd_val = v; };
         auto w32 = [](uint64_t v) { return uint64_t(sx(v & 0xFFFFFFFFULL, 32)); };
         auto jump = [&](uint64_t t) -> bool {
-            if (t & 3) { o.trap = true; o.cause = 0; o.tval = t; return false; }
+            if (t & 1) { o.trap = true; o.cause = 0; o.tval = t; return false; }   // IALIGN = 16
             o.npc = t;
             return true;
         };
@@ -331,10 +436,10 @@ struct Hart {
         switch (op) {
             case 0x37: wr(uint64_t(immU)); break;
             case 0x17: wr(pc + uint64_t(immU)); break;
-            case 0x6F: if (jump(pc + uint64_t(immJ))) wr(pc + 4); break;
+            case 0x6F: if (jump(pc + uint64_t(immJ))) wr(pc + ilen); break;
             case 0x67:
                 if (f3) return ill();
-                if (jump((a + uint64_t(immI)) & ~1ULL)) wr(pc + 4);
+                if (jump((a + uint64_t(immI)) & ~1ULL)) wr(pc + ilen);
                 break;
             case 0x63: {
                 bool t;

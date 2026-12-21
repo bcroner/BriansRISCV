@@ -22,6 +22,12 @@ module tlb_sv39 #(
     output logic [43:0] a_ppn_o,
     output logic [7:0]  a_perm_o,
 
+    // fetch port for pc + 2 (a 32-bit instruction that crosses a page)
+    input  logic [63:0] c_va_i,
+    output logic        c_hit_o,
+    output logic [43:0] c_ppn_o,
+    output logic [7:0]  c_perm_o,
+
     // ROB-head port
     input  logic [63:0] b_va_i,
     output logic        b_hit_o,
@@ -68,11 +74,19 @@ module tlb_sv39 #(
         b_hit_o  = 1'b0;
         b_ppn_o  = '0;
         b_perm_o = '0;
+        c_hit_o  = 1'b0;
+        c_ppn_o  = '0;
+        c_perm_o = '0;
         for (int unsigned e = 0; e < NUM_ENTRIES; e++) begin
             if (!a_hit_o && match(e, a_va_i)) begin
                 a_hit_o  = 1'b1;
                 a_ppn_o  = page(e, a_va_i);
                 a_perm_o = perm[e];
+            end
+            if (!c_hit_o && match(e, c_va_i)) begin
+                c_hit_o  = 1'b1;
+                c_ppn_o  = page(e, c_va_i);
+                c_perm_o = perm[e];
             end
             if (!b_hit_o && match(e, b_va_i)) begin
                 b_hit_o  = 1'b1;

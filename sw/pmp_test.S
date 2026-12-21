@@ -86,6 +86,7 @@ x_check:
     ecall                           # trap 6: ecall from S, ends the test
 
     # ---- trap handler: check mcause and mtval, resume at the next step
+    .balign 4                       # mtvec needs a 4-byte aligned base
 trap:
     la    t0, stage
     ld    t1, 0(t0)
@@ -127,6 +128,8 @@ park:
     j     park
 
     .balign 0x10000                 # 0x8001_0000
+    .option push
+    .option norvc                   # 32-bit instructions, so the boundary is at a known slot
 xcode:
     .rept 7
     addi  a0, a0, 1
@@ -136,6 +139,7 @@ xdenied:                            # 0x8001_0020: readable, not executable
     .rept 8
     addi  a0, a0, 100
     .endr
+    .option pop
 
     .section .data
     .balign 8
