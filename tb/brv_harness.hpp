@@ -95,7 +95,15 @@ public:
             snprintf(buf, sizeof buf, "hart %d pc %016" PRIx64 ": instruction %08x, memory holds %08x", h, pc, inst, in);
             return fail(buf);
         }
-        bool dut_we = rd_we && rd != 0;
+        // the RTL reports FP destination registers as rd 32..63
+        bool dut_fwe = rd_we && rd >= 32;
+        if (dut_fwe != o.f_we || (o.f_we && (unsigned(rd) != 32 + o.frd || (!o.nondet && rd_val != o.f_val)))) {
+            snprintf(buf, sizeof buf,
+                     "hart %d pc %016" PRIx64 " inst %08x: f write f%d=%016" PRIx64 " (we %d), reference f%u=%016" PRIx64 " (we %d)",
+                     h, pc, in, rd - 32, rd_val, dut_fwe, o.frd, o.f_val, o.f_we);
+            return fail(buf);
+        }
+        bool dut_we = rd_we && rd != 0 && rd < 32;
         if (dut_we != o.rd_we || (o.rd_we && (unsigned(rd) != o.rd || (!o.nondet && rd_val != o.rd_val)))) {
             snprintf(buf, sizeof buf,
                      "hart %d pc %016" PRIx64 " inst %08x: rd write x%d=%016" PRIx64 " (we %d), reference x%u=%016" PRIx64 " (we %d)",

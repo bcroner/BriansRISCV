@@ -1,6 +1,6 @@
 // BriansRISCV M-Class core: shared parameters and types.
 //
-// The core is a superscalar out-of-order RV64IMAC + Zicsr + Zifencei
+// The core is a superscalar out-of-order RV64IMAFDC + Zicsr + Zifencei
 // core: register renaming onto a physical register file, a reorder buffer with
 // precise traps, an issue queue with busy-table wakeup, NUM_ALU single-cycle
 // integer/branch/address pipes and one multiply/divide unit. Loads, stores and
@@ -64,7 +64,8 @@ package riscv_mclass_pkg;
         C_AMO     = 5'd16,  // LR, SC and AMOs (A extension), performed by the cluster bus
         C_SRET    = 5'd17,
         C_SFENCE  = 5'd18,  // SFENCE.VMA
-        C_IWALK   = 5'd19   // fetch could not translate pc: walk at the ROB head, then refetch
+        C_IWALK   = 5'd19,  // fetch could not translate pc: walk at the ROB head, then refetch
+        C_FP      = 5'd20   // F/D arithmetic, conversions, moves (executed at the ROB head)
     } uop_class_e;
 
     // AMO funct5 codes (inst[31:27])
@@ -90,6 +91,7 @@ package riscv_mclass_pkg;
         logic [31:0]        inst;       // the 32-bit instruction (compressed ones expanded)
         logic               is_c;       // a 16-bit instruction (pc steps by 2)
         logic [15:0]        craw;       // its original encoding
+        logic               is_fp;      // F/D instruction (C_FP, or an FP load/store)
         logic               fused;      // LUI rd + ADDI rd,rd fused into one uop
         logic [31:0]        inst2;      // the absorbed ADDI (trace only)
         uop_class_e         cls;
@@ -146,8 +148,7 @@ package riscv_mclass_pkg;
 
 
     // RV64C: expand a 16-bit instruction to its 32-bit equivalent. Returns
-    // 32'h0 (an illegal encoding) for reserved and unsupported encodings,
-    // including the floating-point loads and stores (no F/D yet).
+    // 32'h0 (an illegal encoding) for reserved encodings.
     /* verilator lint_off UNUSEDSIGNAL */
     function automatic logic [31:0] c_expand(input logic [15:0] c);
         logic [4:0]  rd, rs1, rs2, rdp, rs1p, rs2p;
@@ -180,6 +181,14 @@ package riscv_mclass_pkg;
             5'b110_00: begin  // C.SW
                 imm = {5'd0, c[5], c[12:10], c[6], 2'b00};
                 return {imm[11:5], rs2p, rs1p, 3'b010, imm[4:0], 7'b0100011};
+            end
+            5'b001_00: begin  // C.FLD
+                imm = {4'd0, c[6:5], c[12:10], 3'b000};
+                return {imm, rs1p, 3'b011, rdp, 7'b0000111};
+            end
+            5'b101_00: begin  // C.FSD
+                imm = {4'd0, c[6:5], c[12:10], 3'b000};
+                return {imm[11:5], rs2p, rs1p, 3'b011, imm[4:0], 7'b0100111};
             end
             5'b111_00: begin  // C.SD
                 imm = {4'd0, c[6:5], c[12:10], 3'b000};
@@ -221,6 +230,14 @@ package riscv_mclass_pkg;
             5'b111_01: return {boff[12], boff[10:5], 5'd0, rs1p, 3'b001, boff[4:1], boff[11], 7'b1100011};  // C.BNEZ
             // ---- quadrant 2
             5'b000_10: return {6'b000000, c[12], c[6:2], rd, 3'b001, rd, 7'b0010011};      // C.SLLI
+            5'b001_10: begin  // C.FLDSP
+                imm = {3'd0, c[4:2], c[12], c[6:5], 3'b000};
+                return {imm, 5'd2, 3'b011, rd, 7'b0000111};
+            end
+            5'b101_10: begin  // C.FSDSP
+                imm = {3'd0, c[9:7], c[12:10], 3'b000};
+                return {imm[11:5], rs2, 5'd2, 3'b011, imm[4:0], 7'b0100111};
+            end
             5'b010_10: begin  // C.LWSP
                 imm = {4'd0, c[3:2], c[12], c[6:4], 2'b00};
                 return (rd == 5'd0) ? 32'h0 : {imm, 5'd2, 3'b010, rd, 7'b0000011};
@@ -246,7 +263,7 @@ package riscv_mclass_pkg;
                 imm = {3'd0, c[9:7], c[12:10], 3'b000};
                 return {imm[11:5], rs2, 5'd2, 3'b011, imm[4:0], 7'b0100011};
             end
-            default: return 32'h0;   // reserved, or C.FLD/FSD/FLDSP/FSDSP (no F/D)
+            default: return 32'h0;   // reserved
         endcase
     endfunction
     /* verilator lint_on UNUSEDSIGNAL */

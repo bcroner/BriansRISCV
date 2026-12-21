@@ -1,7 +1,8 @@
 // Reference instruction-set simulator for the BriansRISCV verification harness.
 //
-// Implements exactly the architecture the RTL claims: RV64IMA + Zicsr +
-// Zifencei, machine, supervisor and user modes with trap delegation, the custom-0 IGDC bit-block swap, precise
+// Implements exactly the architecture the RTL claims: RV64IMAFDC + Zicsr +
+// Zifencei, machine, supervisor and user modes with trap delegation,
+// floating point through Berkeley SoftFloat (RISC-V NaN rules), the custom-0 IGDC bit-block swap, precise
 // traps, MRET, and the same CSR set (unimplemented CSRs trap as illegal).
 // The harness steps one Hart per retired instruction reported by the RTL and
 // compares the results.
@@ -10,6 +11,10 @@
 #include <cstring>
 #include <string>
 #include <vector>
+
+extern "C" {
+#include "softfloat.h"
+}
 
 namespace iss {
 
@@ -48,6 +53,12 @@ struct Outcome {
     unsigned csr_addr = 0;
     uint64_t csr_val = 0;
     bool mret = false, sret = false;
+    // floating point
+    bool f_we = false;            // writes FP register frd
+    unsigned frd = 0;
+    uint64_t f_val = 0;
+    unsigned fflags_or = 0;       // exception flags raised
+    bool fs_dirty = false;        // sets mstatus.FS to Dirty
 };
 
 static inline int64_t sx(uint64_t v, unsigned bits) {
@@ -84,14 +95,18 @@ struct Hart {
     uint64_t mcycle_shadow = 0;  // last value seen from the RTL
 
     static constexpr uint64_t MISA = (2ULL << 62) | (1ULL << 0) | (1ULL << 8) | (1ULL << 12) |
-                                     (1ULL << 18) | (1ULL << 20) | (1ULL << 2);
-    static constexpr uint64_t SSTATUS_MASK = 0x00000003000C0122ULL;
+                                     (1ULL << 18) | (1ULL << 20) | (1ULL << 2) | (1ULL << 3) | (1ULL << 5);
+    static constexpr uint64_t SSTATUS_MASK = 0x80000003000C6122ULL;   // ... and SD, FS
+
+    uint64_t f[32] = {0};
+    unsigned frm = 0, fflags = 0, fs = 0;      // fs: mstatus.FS (0 Off, 3 Dirty)
 
     uint64_t mstatus() const {
         return (2ULL << 34) | (2ULL << 32) | (uint64_t(tsr) << 22) | (uint64_t(tw) << 21) |
                (uint64_t(tvm) << 20) | (uint64_t(mxr) << 19) | (uint64_t(sum) << 18) | (uint64_t(mprv) << 17) |
                (uint64_t(mpp) << 11) | (uint64_t(spp) << 8) | (uint64_t(mpie_bit) << 7) | (uint64_t(spie_bit) << 5) |
-               (uint64_t(mie_bit) << 3) | (uint64_t(sie_bit) << 1);
+               (uint64_t(mie_bit) << 3) | (uint64_t(sie_bit) << 1) | (uint64_t(fs) << 13) |
+               (uint64_t(fs == 3) << 63);
     }
 
     // ---------------- Sv39 ----------------
@@ -167,6 +182,7 @@ struct Hart {
     }
 
     // RV64C: the 32-bit equivalent of a 16-bit instruction, or 0 (illegal).
+    static constexpr bool rvc_fp = true;     // D present: C.FLD/FSD/FLDSP/FSDSP decode
     static uint32_t c_expand(uint32_t c) {
         auto b = [&](unsigned hi, unsigned lo) { return (c >> lo) & ((1u << (hi - lo + 1)) - 1); };
         auto bit = [&](unsigned n) { return (c >> n) & 1; };
@@ -197,7 +213,11 @@ struct Hart {
                 case 3: return I(int32_t((b(6, 5) << 6) | (b(12, 10) << 3)), rs1p, 3, rdp, 0x03);
                 case 6: return S(int32_t((bit(5) << 6) | (b(12, 10) << 3) | (bit(6) << 2)), rdp, rs1p, 2, 0x23);
                 case 7: return S(int32_t((b(6, 5) << 6) | (b(12, 10) << 3)), rdp, rs1p, 3, 0x23);
-                default: return 0;   // reserved, C.FLD, C.FSD
+                case 1: if (rvc_fp) return I(int32_t((b(6, 5) << 6) | (b(12, 10) << 3)), rs1p, 3, rdp, 0x07);   // C.FLD
+                        return 0;
+                case 5: if (rvc_fp) return S(int32_t((b(6, 5) << 6) | (b(12, 10) << 3)), rdp, rs1p, 3, 0x27);  // C.FSD
+                        return 0;
+                default: return 0;   // reserved
             }
         }
         if (q == 1) {
@@ -252,7 +272,11 @@ struct Hart {
                     return R(0, rs2, rd, 0, rd, 0x33);                       // C.ADD
                 case 6: return S(int32_t((b(8, 7) << 6) | (b(12, 9) << 2)), rs2, 2, 2, 0x23);
                 case 7: return S(int32_t((b(9, 7) << 6) | (b(12, 10) << 3)), rs2, 2, 3, 0x23);
-                default: return 0;   // C.FLDSP, C.FSDSP
+                case 1: if (rvc_fp) return I(int32_t((b(4, 2) << 6) | (bit(12) << 5) | (b(6, 5) << 3)), 2, 3, rd, 0x07);  // C.FLDSP
+                        return 0;
+                case 5: if (rvc_fp) return S(int32_t((b(9, 7) << 6) | (b(12, 10) << 3)), rs2, 2, 3, 0x27);   // C.FSDSP
+                        return 0;
+                default: return 0;
             }
         }
         return 0;
@@ -294,6 +318,7 @@ struct Hart {
             case 0x3A0: case 0x3A2:
             case 0xB00: case 0xB02: case 0xC00: case 0xC01: case 0xC02:
             case 0xF11: case 0xF12: case 0xF13: case 0xF14: case 0xF15: return true;
+            case 0x001: case 0x002: case 0x003: return true;
             default: break;
         }
         return (a >= 0xB03 && a <= 0xB1F) || (a >= 0xC03 && a <= 0xC1F) || (a >= 0x323 && a <= 0x33F) ||
@@ -304,6 +329,7 @@ struct Hart {
     }
     bool csr_ok(unsigned a, bool w) const {
         if (!csr_exists(a)) return false;
+        if (a >= 1 && a <= 3 && fs == 0) return false;        // fcsr needs mstatus.FS on
         if (priv < ((a >> 8) & 3)) return false;
         if (w && (a >> 10) == 3) return false;
         if (a == 0x180 && priv == 1 && tvm) return false;
@@ -351,6 +377,9 @@ struct Hart {
             case 0xB00: case 0xC00: return mcycle_shadow;
             case 0xB02: case 0xC02: return minstret;
             case 0xF14: return hartid;
+            case 0x001: return fflags;
+            case 0x002: return frm;
+            case 0x003: return (frm << 5) | fflags;
             default: return (a >= 0x3B0 && a <= 0x3BF) ? pmpaddr[a & 15] : 0;
         }
     }
@@ -363,11 +392,16 @@ struct Hart {
                 unsigned m = (v >> 11) & 3; mpp = m == 2 ? 0 : m;
                 mprv = (v >> 17) & 1; sum = (v >> 18) & 1; mxr = (v >> 19) & 1;
                 tvm = (v >> 20) & 1; tw = (v >> 21) & 1; tsr = (v >> 22) & 1;
+                fs = (v >> 13) & 3;
                 break;
             }
+            case 0x001: fflags = v & 31; fs = 3; break;
+            case 0x002: frm = v & 7; fs = 3; break;
+            case 0x003: fflags = v & 31; frm = (v >> 5) & 7; fs = 3; break;
             case 0x100:
                 sie_bit = (v >> 1) & 1; spie_bit = (v >> 5) & 1; spp = (v >> 8) & 1;
                 sum = (v >> 18) & 1; mxr = (v >> 19) & 1;
+                fs = (v >> 13) & 3;
                 break;
             case 0x302: medeleg = v & 0xB3FF; break;
             case 0x303: mideleg = v & 0x222; break;
@@ -407,6 +441,178 @@ struct Hart {
                         pmpaddr[i] = v & ((1ULL << 54) - 1);
                 }
                 break;
+        }
+    }
+
+
+    // ---------------- F and D ----------------
+    static constexpr uint64_t BOX = 0xFFFFFFFF00000000ULL;
+    static constexpr uint32_t QNAN32 = 0x7FC00000u;
+    static constexpr uint64_t QNAN64 = 0x7FF8000000000000ULL;
+    static bool f32_isNaN(float32_t a) { return ((a.v >> 23) & 0xFF) == 0xFF && (a.v & 0x7FFFFF); }
+    static bool f64_isNaN(float64_t a) { return ((a.v >> 52) & 0x7FF) == 0x7FF && (a.v & ((1ULL << 52) - 1)); }
+    uint32_t fs32(unsigned r) const { return (f[r] & BOX) == BOX ? uint32_t(f[r]) : QNAN32; }   // unbox
+
+    static uint64_t fclass32(uint32_t v) {
+        bool s = v >> 31; uint32_t e = (v >> 23) & 0xFF, m = v & 0x7FFFFF;
+        if (e == 0xFF) return m ? ((m >> 22) ? 512 : 256) : (s ? 1 : 128);
+        if (e == 0) return m ? (s ? 4 : 32) : (s ? 8 : 16);
+        return s ? 2 : 64;
+    }
+    static uint64_t fclass64(uint64_t v) {
+        bool s = v >> 63; uint64_t e = (v >> 52) & 0x7FF, m = v & ((1ULL << 52) - 1);
+        if (e == 0x7FF) return m ? ((m >> 51) ? 512 : 256) : (s ? 1 : 128);
+        if (e == 0) return m ? (s ? 4 : 32) : (s ? 8 : 16);
+        return s ? 2 : 64;
+    }
+
+    // Execute an FP instruction (opcodes 07, 27, 43, 47, 4B, 4F, 53). Returns false: illegal.
+    bool fp_exec(uint32_t in, Outcome& o) const {
+        unsigned op = in & 0x7F, rd = (in >> 7) & 31, f3 = (in >> 12) & 7, rs1 = (in >> 15) & 31,
+                 rs2 = (in >> 20) & 31, rs3 = in >> 27, fmt = (in >> 25) & 3, f5 = in >> 27;
+        if (fs == 0) return false;
+        unsigned rm = f3 == 7 ? frm : f3;
+        bool rm_ok = rm <= 4;
+        auto wf = [&](uint64_t v) { o.f_we = true; o.frd = rd; o.f_val = v; o.fs_dirty = true; };
+        auto wx = [&](uint64_t v) { o.rd_we = rd != 0; o.rd = rd; o.rd_val = v; };
+        auto flags = [&]() {
+            o.fflags_or = softfloat_exceptionFlags & 31;
+            if (o.fflags_or) o.fs_dirty = true;
+        };
+        softfloat_exceptionFlags = 0;
+        softfloat_roundingMode = uint_fast8_t(rm);
+
+        if (op == 0x07 || op == 0x27) return true;     // loads/stores: handled with memory below
+        if (op == 0x43 || op == 0x47 || op == 0x4B || op == 0x4F) {
+            if (fmt > 1 || !rm_ok) return false;
+            bool np = op == 0x4B || op == 0x4F, nc = op == 0x47 || op == 0x4F;   // negate product, addend
+            if (fmt == 0) {
+                float32_t a{fs32(rs1) ^ (np ? 0x80000000u : 0)}, b{fs32(rs2)}, c{fs32(rs3) ^ (nc ? 0x80000000u : 0)};
+                wf(BOX | f32_mulAdd(a, b, c).v);
+            } else {
+                float64_t a{f[rs1] ^ (np ? 1ULL << 63 : 0)}, b{f[rs2]}, c{f[rs3] ^ (nc ? 1ULL << 63 : 0)};
+                wf(f64_mulAdd(a, b, c).v);
+            }
+            flags();
+            return true;
+        }
+        if (op != 0x53 || fmt > 1) return false;
+        bool D = fmt == 1;
+        float32_t a32{fs32(rs1)}, b32{fs32(rs2)};
+        float64_t a64{f[rs1]}, b64{f[rs2]};
+        switch (f5) {
+            case 0: case 1: case 2: case 3:                      // FADD FSUB FMUL FDIV
+                if (!rm_ok) return false;
+                if (!D) wf(BOX | (f5 == 0 ? f32_add(a32, b32) : f5 == 1 ? f32_sub(a32, b32) :
+                                  f5 == 2 ? f32_mul(a32, b32) : f32_div(a32, b32)).v);
+                else    wf((f5 == 0 ? f64_add(a64, b64) : f5 == 1 ? f64_sub(a64, b64) :
+                            f5 == 2 ? f64_mul(a64, b64) : f64_div(a64, b64)).v);
+                flags();
+                return true;
+            case 11:                                             // FSQRT
+                if (!rm_ok || rs2) return false;
+                if (!D) wf(BOX | f32_sqrt(a32).v); else wf(f64_sqrt(a64).v);
+                flags();
+                return true;
+            case 4: {                                            // FSGNJ / FSGNJN / FSGNJX
+                if (f3 > 2) return false;
+                if (!D) {
+                    uint32_t x = a32.v, y = b32.v, sb = f3 == 0 ? (y & 0x80000000u) : f3 == 1 ? (~y & 0x80000000u)
+                                                                                      : ((x ^ y) & 0x80000000u);
+                    wf(BOX | (x & 0x7FFFFFFFu) | sb);
+                } else {
+                    uint64_t x = a64.v, y = b64.v, m = 1ULL << 63;
+                    uint64_t sb = f3 == 0 ? (y & m) : f3 == 1 ? (~y & m) : ((x ^ y) & m);
+                    wf((x & ~m) | sb);
+                }
+                return true;
+            }
+            case 5: {                                            // FMIN / FMAX
+                if (f3 > 1) return false;
+                bool mx = f3 == 1;
+                if (!D) {
+                    bool an = f32_isNaN(a32), bn = f32_isNaN(b32);
+                    if (f32_isSignalingNaN(a32) || f32_isSignalingNaN(b32)) softfloat_exceptionFlags |= 16;
+                    uint32_t r;
+                    if (an && bn) r = QNAN32;
+                    else if (an) r = b32.v;
+                    else if (bn) r = a32.v;
+                    else {
+                        bool lt = f32_lt_quiet(a32, b32) || (f32_eq(a32, b32) && (a32.v >> 31) && !(b32.v >> 31));
+                        r = (lt != mx) ? a32.v : b32.v;
+                    }
+                    wf(BOX | r);
+                } else {
+                    bool an = f64_isNaN(a64), bn = f64_isNaN(b64);
+                    if (f64_isSignalingNaN(a64) || f64_isSignalingNaN(b64)) softfloat_exceptionFlags |= 16;
+                    uint64_t r;
+                    if (an && bn) r = QNAN64;
+                    else if (an) r = b64.v;
+                    else if (bn) r = a64.v;
+                    else {
+                        bool lt = f64_lt_quiet(a64, b64) || (f64_eq(a64, b64) && (a64.v >> 63) && !(b64.v >> 63));
+                        r = (lt != mx) ? a64.v : b64.v;
+                    }
+                    wf(r);
+                }
+                flags();
+                return true;
+            }
+            case 8:                                              // FCVT.S.D / FCVT.D.S
+                if (!rm_ok) return false;
+                if (!D && rs2 == 1) wf(BOX | f64_to_f32(a64).v);
+                else if (D && rs2 == 0) wf(f32_to_f64(a32).v);
+                else return false;
+                flags();
+                return true;
+            case 20: {                                           // FEQ FLT FLE
+                if (f3 > 2) return false;
+                bool r = !D ? (f3 == 2 ? f32_eq(a32, b32) : f3 == 1 ? f32_lt(a32, b32) : f32_le(a32, b32))
+                            : (f3 == 2 ? f64_eq(a64, b64) : f3 == 1 ? f64_lt(a64, b64) : f64_le(a64, b64));
+                wx(r);
+                flags();
+                return true;
+            }
+            case 24: {                                           // FCVT.W/WU/L/LU.fmt
+                if (!rm_ok || rs2 > 3) return false;
+                uint64_t r;
+                switch (rs2) {
+                    case 0: r = uint64_t(int64_t(!D ? f32_to_i32(a32, rm, true) : f64_to_i32(a64, rm, true))); break;
+                    case 1: r = uint64_t(sx(uint32_t(!D ? f32_to_ui32(a32, rm, true) : f64_to_ui32(a64, rm, true)), 32)); break;
+                    case 2: r = uint64_t(!D ? f32_to_i64(a32, rm, true) : f64_to_i64(a64, rm, true)); break;
+                    default: r = !D ? f32_to_ui64(a32, rm, true) : f64_to_ui64(a64, rm, true); break;
+                }
+                wx(r);
+                flags();
+                return true;
+            }
+            case 26: {                                           // FCVT.fmt.W/WU/L/LU
+                if (!rm_ok || rs2 > 3) return false;
+                uint64_t v = x[rs1];
+                if (!D) {
+                    float32_t r = rs2 == 0 ? i32_to_f32(int32_t(v)) : rs2 == 1 ? ui32_to_f32(uint32_t(v))
+                                : rs2 == 2 ? i64_to_f32(int64_t(v)) : ui64_to_f32(v);
+                    wf(BOX | r.v);
+                } else {
+                    float64_t r = rs2 == 0 ? i32_to_f64(int32_t(v)) : rs2 == 1 ? ui32_to_f64(uint32_t(v))
+                                : rs2 == 2 ? i64_to_f64(int64_t(v)) : ui64_to_f64(v);
+                    wf(r.v);
+                }
+                flags();
+                return true;
+            }
+            case 28:                                             // FMV.X.W/D, FCLASS
+                if (rs2) return false;
+                if (f3 == 0) wx(!D ? uint64_t(sx(uint32_t(f[rs1]), 32)) : f[rs1]);
+                else if (f3 == 1) wx(!D ? fclass32(a32.v) : fclass64(a64.v));
+                else return false;
+                return true;
+            case 30:                                             // FMV.W.X / FMV.D.X
+                if (rs2 || f3) return false;
+                wf(!D ? (BOX | uint32_t(x[rs1])) : x[rs1]);
+                return true;
+            default:
+                return false;
         }
     }
 
@@ -610,6 +816,33 @@ struct Hart {
                 wr(old);
                 break;
             }
+            case 0x07: case 0x27: {                              // FLW FLD FSW FSD
+                if (fs == 0 || (f3 != 2 && f3 != 3)) return ill();
+                unsigned n = f3 == 2 ? 4 : 8;
+                bool st = op == 0x27;
+                uint64_t ad = a + uint64_t(st ? immS : immI);
+                if (ad & (n - 1)) { o.trap = true; o.cause = st ? 6 : 4; o.tval = ad; return o; }
+                uint64_t pa;
+                if (Xlat xl = translate(ad, st ? STORE : LOAD, pa, n); xl != XL_OK) {
+                    o.trap = true; o.tval = ad;
+                    o.cause = xl == XL_PAGE ? (st ? 15 : 13) : (st ? 7 : 5);
+                    return o;
+                }
+                o.maddr = ad; o.paddr = pa; o.msize = n;
+                if (st) {
+                    o.is_store = true;
+                    o.mdata = n == 8 ? f[(in >> 20) & 31] : (f[(in >> 20) & 31] & 0xFFFFFFFFULL);
+                } else {
+                    o.is_load = true;
+                    uint64_t v = mem->in_ram(pa, n) ? mem->read(pa, n) : 0;
+                    if (!mem->in_ram(pa, n)) o.nondet = true;
+                    o.f_we = true; o.frd = rd; o.f_val = n == 8 ? v : (BOX | v); o.fs_dirty = true;
+                }
+                break;
+            }
+            case 0x43: case 0x47: case 0x4B: case 0x4F: case 0x53:
+                if (!fp_exec(in, o)) return ill();
+                break;
             case 0x0B:
                 if (f3 || f7) return ill();
                 wr(igdc_block_swap64(a, b & 63));
@@ -663,6 +896,9 @@ struct Hart {
     // Commit an executed instruction. rd_override supplies nondeterministic values.
     void retire(const Outcome& o, bool use_override, uint64_t rd_override) {
         if (o.rd_we) x[o.rd] = use_override ? rd_override : o.rd_val;
+        if (o.f_we) f[o.frd] = use_override ? rd_override : o.f_val;
+        fflags |= o.fflags_or;
+        if (o.fs_dirty) fs = 3;
         if (o.csr_we) csr_write(o.csr_addr, o.csr_val);
         if (o.mret) {
             priv = mpp; mie_bit = mpie_bit; mpie_bit = true;

@@ -108,7 +108,56 @@ public:
     }
 
     // One straight-line instruction (no control flow); never writes `avoid`.
+    // One random F/D instruction (or an FP CSR access / FS toggle).
+    void fp_simple(Program& P, unsigned avoid) {
+        auto fr = [&]() { return unsigned(r(32)); };
+        auto rm = [&]() { return p(6) ? unsigned(5 + r(2)) : p(30) ? 7u : unsigned(r(5)); };   // 5,6 illegal
+        unsigned d = unsigned(r(2)), rd = fr();
+        unsigned x;
+        do x = reg(); while (x == avoid);
+        unsigned k = unsigned(r(100));
+        auto OPFP = [&](unsigned f5, unsigned rs2, unsigned f3, unsigned rdd, unsigned rs1) {
+            return R((f5 << 2) | d, rs2, rs1, f3, rdd, 0x53); };
+        if (k < 30) {                                    // two-operand arithmetic
+            static const unsigned f5s[] = {0, 1, 2, 3, 4, 4, 4, 5, 5};
+            static const unsigned f3x[] = {9, 9, 9, 9, 0, 1, 2, 0, 1};    // 9: a rounding mode
+            unsigned i = unsigned(r(9));
+            P.emit(OPFP(f5s[i], fr(), f3x[i] == 9 ? rm() : f3x[i], rd, fr()));
+        } else if (k < 40) {                             // FMA
+            static const unsigned opc[] = {0x43, 0x47, 0x4B, 0x4F};
+            P.emit((fr() << 27) | (d << 25) | (fr() << 20) | (fr() << 15) | (rm() << 12) | (rd << 7) | opc[r(4)]);
+        } else if (k < 45) {                             // sqrt, fcvt between formats
+            if (p(50)) P.emit(OPFP(11, 0, rm(), rd, fr()));
+            else       P.emit(OPFP(8, d ? 0 : 1, rm(), rd, fr()));
+        } else if (k < 55) {                             // compares, classify, moves to integer
+            unsigned c = unsigned(r(4));
+            if (c == 0) P.emit(OPFP(20, fr(), unsigned(r(3)), x, fr()));
+            else if (c == 1) P.emit(OPFP(28, 0, 1, x, fr()));
+            else if (c == 2) P.emit(OPFP(28, 0, 0, x, fr()));
+            else P.emit(OPFP(24, unsigned(r(4)), rm(), x, fr()));
+        } else if (k < 70) {                             // from integer
+            if (p(50)) P.emit(OPFP(26, unsigned(r(4)), rm(), rd, src()));
+            else       P.emit(OPFP(30, 0, 0, rd, src()));
+        } else if (k < 85) {                             // FP loads and stores
+            unsigned n = d ? 8 : 4;
+            int32_t off = int32_t(r(2040 / n)) * int32_t(n);
+            if (p(4)) off += 2;
+            unsigned base = p(70) ? 30 : 29;
+            if (p(50)) P.emit(I(off, base, d ? 3 : 2, rd, 0x07));
+            else       P.emit(S(off, rd, base, d ? 3 : 2, 0x27));
+        } else if (k < 95) {                             // fflags, frm, fcsr
+            unsigned c = 1 + unsigned(r(3)), f3 = 1 + unsigned(r(3)) + (p(40) ? 4 : 0);
+            unsigned sr = (f3 & 4) ? unsigned(r(32)) : src();
+            P.emit(CSR(c, sr, f3, x));
+        } else {                                         // mstatus.FS: mostly on, sometimes off
+            P.li(27, 3ULL << 13);
+            P.emit(CSR(0x300, 27, p(25) ? 3 : 2, 0));    // csrc / csrs
+            if (p(50)) { P.li(27, 1ULL << 13); P.emit(CSR(0x300, 27, 2, 0)); }
+        }
+    }
+
     void simple(Program& P, unsigned hart, unsigned avoid = 0) {
+        if (p(18)) { fp_simple(P, avoid); return; }
         unsigned rd;
         do rd = reg(); while (rd == avoid);
         unsigned k = unsigned(r(100));
@@ -282,6 +331,12 @@ public:
             P.emit(CSR(0x305, 31, 1, 0));               // csrw mtvec, x31
             P.li(30, PRIV + 0x10000ULL * h);
             P.li(29, SHARED);
+            P.li(27, 1ULL << 13);
+            P.emit(CSR(0x300, 27, 2, 0));               // mstatus.FS = Initial
+            for (unsigned fx = 0; fx < 32; ++fx) {      // random FP registers, boxed or not
+                P.li(27, p(40) ? (0xFFFFFFFF00000000ULL | uint32_t(rng())) : value());
+                P.emit(R(0x79, 0, 27, 0, fx, 0x53));    // fmv.d.x
+            }
             for (unsigned x = 1; x <= POOL_MAX; ++x) P.li(x, value());
             if (p(50)) P.emit(CSR(0x300, 8, 6, 0));     // csrsi mstatus, MIE
             if (p(50)) { P.li(27, 0x888); P.emit(CSR(0x304, 27, 2, 0)); }

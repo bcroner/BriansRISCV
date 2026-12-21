@@ -1,4 +1,4 @@
-// Parallel RV64IMAC + Zicsr + Zifencei decoder with LUI+ADDI macro-op fusion.
+// Parallel RV64IMAFDC + Zicsr + Zifencei decoder with LUI+ADDI macro-op fusion.
 // Purely combinational: the rename stage decodes the fetch buffer in the
 // same cycle it renames it.
 module decode_10wide
@@ -139,6 +139,39 @@ module decode_10wide
                              !(inst[31:27] inside {5'b00000, 5'b00001, 5'b00010, 5'b00011, 5'b00100,
                                                    5'b01000, 5'b01100, 5'b10000, 5'b10100, 5'b11000, 5'b11100}) ||
                              (inst[31:27] == AMO_LR && inst[24:20] != 5'd0);
+            end
+            7'b0000111, 7'b0100111: begin  // FLW, FLD, FSW, FSD
+                u.is_fp    = 1'b1;
+                u.cls      = (opcode == 7'b0000111) ? C_LOAD : C_STORE;
+                u.uses_rs1 = 1'b1;
+                u.imm      = (opcode == 7'b0000111) ? {{52{inst[31]}}, inst[31:20]}
+                                                    : {{52{inst[31]}}, inst[31:25], inst[11:7]};
+                ill        = !(f3 inside {3'b010, 3'b011});
+            end
+            7'b1000011, 7'b1000111, 7'b1001011, 7'b1001111: begin  // FMADD FMSUB FNMSUB FNMADD
+                u.is_fp = 1'b1;
+                u.cls   = C_FP;
+                ill     = inst[26] || f3 inside {3'b101, 3'b110};
+            end
+            7'b1010011: begin  // OP-FP
+                logic [4:0] f5;
+                f5      = inst[31:27];
+                u.is_fp = 1'b1;
+                u.cls   = C_FP;
+                ill     = inst[26];
+                case (f5)
+                    5'd0, 5'd1, 5'd2, 5'd3: ill = ill || f3 inside {3'b101, 3'b110};
+                    5'd11: ill = ill || inst[24:20] != 5'd0 || f3 inside {3'b101, 3'b110};
+                    5'd4:  ill = ill || f3 > 3'd2;
+                    5'd5:  ill = ill || f3 > 3'd1;
+                    5'd8:  ill = ill || inst[24:20] != (inst[25] ? 5'd0 : 5'd1) || f3 inside {3'b101, 3'b110};
+                    5'd20: begin ill = ill || f3 > 3'd2;                u.uses_rd = 1'b1; end
+                    5'd24: begin ill = ill || inst[24:20] > 5'd3 || f3 inside {3'b101, 3'b110}; u.uses_rd = 1'b1; end
+                    5'd26: begin ill = ill || inst[24:20] > 5'd3 || f3 inside {3'b101, 3'b110}; u.uses_rs1 = 1'b1; end
+                    5'd28: begin ill = ill || inst[24:20] != 5'd0 || f3 > 3'd1; u.uses_rd = 1'b1; end
+                    5'd30: begin ill = ill || inst[24:20] != 5'd0 || f3 != 3'd0; u.uses_rs1 = 1'b1; end
+                    default: ill = 1'b1;
+                endcase
             end
             7'b0001011: begin  // custom-0: IGDC bit-block swap, R-type
                 u.uses_rd  = 1'b1;

@@ -148,6 +148,9 @@ module exec_21pipe_engine
                     alu_wb_o[p].result = a + u.imm;
                     alu_wb_o[p].data   = b;
                 end
+                C_FP: begin
+                    alu_wb_o[p].data = a;      // integer rs1 (FCVT.fmt.int, FMV.fmt.X)
+                end
                 C_AMO: begin
                     alu_wb_o[p].result = a;
                     alu_wb_o[p].data   = b;

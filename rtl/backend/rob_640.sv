@@ -128,6 +128,7 @@ module rob_640
         logic [31:0]              inst;
         logic                     is_c;
         logic [15:0]              craw;
+        logic                     is_fp;
         logic                     fused;
         logic [31:0]              inst2;
         uop_class_e               cls;
@@ -158,9 +159,16 @@ module rob_640
     logic [53:0] csr_pmpaddr [16];
     logic [63:0] csr_mcycle, csr_minstret;
 
+    // floating point (F and D): architectural registers, updated only at the head
+    logic [63:0] fpr [32];
+    logic [2:0]  csr_frm;
+    logic [4:0]  csr_fflags;
+    logic [1:0]  st_fs;                 // mstatus.FS: 0 Off ... 3 Dirty
+
     // RV64IMASU
     localparam logic [63:0] MISA = (64'd2 << 62) | (64'd1 << 0) | (64'd1 << 8) | (64'd1 << 12) |
-                                   (64'd1 << 18) | (64'd1 << 20) | (64'd1 << 2);   // ... and C
+                                   (64'd1 << 18) | (64'd1 << 20) | (64'd1 << 2) |   // ... and C
+                                   (64'd1 << 3) | (64'd1 << 5);                     // ... and D, F
     localparam logic [63:0] MEDELEG_MASK = 64'hB3FF;   // all but ecall-from-M and reserved codes
     localparam logic [63:0] MIDELEG_MASK = 64'h222;    // SSI, STI, SEI
     localparam logic [63:0] MIE_MASK     = 64'hAAA;
@@ -181,10 +189,10 @@ module rob_640
         return (64'd2 << 34) | (64'd2 << 32) | (64'(st_tsr) << 22) | (64'(st_tw) << 21) |
                (64'(st_tvm) << 20) | (64'(st_mxr) << 19) | (64'(st_sum) << 18) | (64'(st_mprv) << 17) |
                (64'(st_mpp) << 11) | (64'(st_spp) << 8) | (64'(st_mpie) << 7) | (64'(st_spie) << 5) |
-               (64'(st_mie) << 3) | (64'(st_sie) << 1);
+               (64'(st_mie) << 3) | (64'(st_sie) << 1) | (64'(st_fs) << 13) | (64'(st_fs == 2'd3) << 63);
     endfunction
 
-    localparam logic [63:0] SSTATUS_MASK = 64'h0000_0003_000C_0122;  // UXL, MXR, SUM, SPP, SPIE, SIE
+    localparam logic [63:0] SSTATUS_MASK = 64'h8000_0003_000C_6122;  // SD, UXL, MXR, SUM, FS, SPP, SPIE, SIE
 
     function automatic logic [ROB_IDX_BITS-1:0] rob_add(input logic [ROB_IDX_BITS-1:0] p, input int unsigned n);
         int unsigned s;
@@ -213,7 +221,8 @@ module rob_640
                          12'h140, 12'h141, 12'h142, 12'h143, 12'h144, 12'h180,
                          12'h3A0, 12'h3A2,
                          12'hB00, 12'hB02, 12'hC00, 12'hC01, 12'hC02,
-                         12'hF11, 12'hF12, 12'hF13, 12'hF14, 12'hF15}
+                         12'hF11, 12'hF12, 12'hF13, 12'hF14, 12'hF15,
+                         12'h001, 12'h002, 12'h003}
             || (a >= 12'h3B0 && a <= 12'h3BF)   // pmpaddr0..15
             || (a >= 12'hB03 && a <= 12'hB1F)   // mhpmcounter3..31 (read zero)
             || (a >= 12'hC03 && a <= 12'hC1F)   // hpmcounter3..31
@@ -252,6 +261,9 @@ module rob_640
             12'hC01: return mtime_i;
             12'hB02, 12'hC02: return csr_minstret;
             12'hF14: return hart_id_i;
+            12'h001: return 64'(csr_fflags);
+            12'h002: return 64'(csr_frm);
+            12'h003: return {56'd0, csr_frm, csr_fflags};
             default: begin
                 if (a >= 12'h3B0 && a <= 12'h3BF) return {10'd0, csr_pmpaddr[a[3:0]]};
                 return 64'd0;
@@ -262,6 +274,7 @@ module rob_640
     // Can the current privilege access CSR a (write: whether it is written)?
     function automatic logic csr_ok(input logic [11:0] a, input logic wr);
         if (!csr_exists(a)) return 1'b0;
+        if (a >= 12'h001 && a <= 12'h003 && st_fs == 2'd0) return 1'b0;   // fcsr needs FS on
         if (priv < a[9:8]) return 1'b0;                       // too little privilege
         if (wr && a[11:10] == 2'b11) return 1'b0;             // read-only
         if (a == 12'h180 && priv == PRV_S && st_tvm) return 1'b0;
@@ -270,6 +283,20 @@ module rob_640
             if (priv == PRV_U && !csr_scounteren[a[4:0]]) return 1'b0;
         end
         return 1'b1;
+    endfunction
+
+    // ---------------- floating point at the head ----------------
+    logic        fp_go, fp_done, fp_illegal, fp_uses_rm, fp_int_rd;
+    logic [2:0]  fp_rm;
+    logic [63:0] fp_res;
+    logic [4:0]  fp_flags;
+    logic        fp_wr, fs_dirty;           // retirement writes an FP register / sets FS Dirty
+    logic [4:0]  fp_wr_idx, fflags_set;
+    logic [63:0] fp_wr_val;
+
+    function automatic logic uses_rm(input logic [31:0] in);
+        if (in[6:0] != 7'b1010011) return 1'b1;                               // FMA
+        return in[31:27] inside {5'd0, 5'd1, 5'd2, 5'd3, 5'd11, 5'd8, 5'd24, 5'd26};
     endfunction
 
     // ---------------- retirement (combinational plan) ----------------
@@ -377,7 +404,7 @@ module rob_640
         xl_ready = !hd_xlat || (hd_canon && hd_allow);
         xl_fault = hd_xlat && (!hd_canon || (tlb_hit_i && !hd_allow) || w_fault);
         hd_go    = (count != '0) && !irq_take && hd.done && !hd.exc &&
-                   ((hd_mem && !hd_mis) || hd.cls == C_IWALK);
+                   ((hd_mem && !hd_mis && !(hd.is_fp && st_fs == 2'd0)) || hd.cls == C_IWALK);
         w_start  = hd_go && hd_xlat && hd_canon && !tlb_hit_i && !w_fault && !w_afault && !w_active;
         w_addr_bad = !(w_addr >= RAM_BASE && w_addr < RAM_BASE + RAM_BYTES) || !pm_ok_w;
 
@@ -387,8 +414,32 @@ module rob_640
         damo_f5_o = hd.inst[31:27];
         daddr_o   = w_active ? w_addr : hd_pa;
         dsize_o   = w_active ? 2'd3 : hd.funct3[1:0];
-        dwdata_o  = hd.sdata;
+        dwdata_o  = hd.is_fp ? fpr[hd.inst[24:20]] : hd.sdata;   // FSW/FSD store an FP register
     end
+
+    always_comb begin
+        fp_uses_rm = uses_rm(hd.inst);
+        fp_rm      = (hd.inst[14:12] == 3'd7) ? csr_frm : hd.inst[14:12];
+        fp_int_rd  = hd.inst[6:0] == 7'b1010011 && hd.inst[31:27] inside {5'd20, 5'd24, 5'd28};
+        fp_illegal = (st_fs == 2'd0) || (hd.cls == C_FP && fp_uses_rm && fp_rm > 3'd4);
+        fp_go      = (count != '0) && !irq_take && hd.done && !hd.exc && hd.cls == C_FP && !fp_illegal;
+    end
+
+    fpu u_fpu (
+        .clk     (clk),
+        .rst_n   (rst_n),
+        .flush_i (flush_o),
+        .start_i (fp_go),
+        .op_i    (fp_go ? hd.inst : 32'd0),
+        .rm_i    (fp_go ? fp_rm : 3'd0),
+        .a_i     (fp_go ? fpr[hd.inst[19:15]] : 64'd0),
+        .b_i     (fp_go ? fpr[hd.inst[24:20]] : 64'd0),
+        .c_i     (fp_go ? fpr[hd.inst[31:27]] : 64'd0),
+        .x_i     (fp_go ? hd.sdata : 64'd0),
+        .done_o  (fp_done),
+        .result_o(fp_res),
+        .flags_o (fp_flags)
+    );
 
     // the PTE the walker is reading
     always_comb begin
@@ -419,6 +470,11 @@ module rob_640
         trap_s        = 1'b0;
         satp_wr       = 1'b0;
         pmp_wr        = 1'b0;
+        fp_wr         = 1'b0;
+        fp_wr_idx     = '0;
+        fp_wr_val     = '0;
+        fflags_set    = '0;
+        fs_dirty      = 1'b0;
         sfence_o      = 1'b0;
         csr_we        = 1'b0;
         csr_addr      = '0;
@@ -464,7 +520,12 @@ module rob_640
                 end else begin
                     case (e.cls)
                         C_LOAD, C_STORE, C_AMO: begin
-                            if (hd_mis) begin
+                            if (e.is_fp && st_fs == 2'd0) begin
+                                trap       = 1'b1;                    // FP load/store with FS off
+                                trap_cause = 64'd2;
+                                trap_epc   = e.pc;
+                                trap_tval  = e.is_c ? {48'd0, e.craw} : {32'd0, e.inst};
+                            end else if (hd_mis) begin
                                 trap       = 1'b1;
                                 trap_cause = (e.cls == C_LOAD || (e.cls == C_AMO && e.inst[31:27] == AMO_LR))
                                              ? 64'd4 : 64'd6;
@@ -500,6 +561,13 @@ module rob_640
                                         cm_wb_data_o  = load_val;
                                     end
                                     cm_value[i] = load_val;
+                                    if (e.is_fp && e.cls == C_LOAD) begin   // FLW is NaN-boxed
+                                        fp_wr     = 1'b1;
+                                        fp_wr_idx = e.rd;
+                                        fp_wr_val = (e.funct3 == 3'b010) ? {32'hFFFF_FFFF, load_val[31:0]} : load_val;
+                                        fs_dirty  = 1'b1;
+                                        cm_value[i] = fp_wr_val;
+                                    end
                                 end
                             end
                             stop = 1'b1;
@@ -545,6 +613,32 @@ module rob_640
                                     flush_o       = 1'b1;
                                     redirect_pc_o = e.pc + 64'd4;
                                 end
+                            end
+                            stop = 1'b1;
+                        end
+                        C_FP: begin
+                            if (fp_illegal) begin
+                                trap       = 1'b1;
+                                trap_cause = 64'd2;
+                                trap_epc   = e.pc;
+                                trap_tval  = {32'd0, e.inst};
+                            end else if (fp_done) begin
+                                cm_valid_o[i] = 1'b1;
+                                fflags_set    = fp_flags;
+                                if (fp_int_rd) begin
+                                    if (e.has_rd) begin
+                                        cm_wb_valid_o = 1'b1;
+                                        cm_wb_prd_o   = e.prd;
+                                        cm_wb_data_o  = fp_res;
+                                    end
+                                    fs_dirty = (fp_flags != '0);
+                                end else begin
+                                    fp_wr     = 1'b1;
+                                    fp_wr_idx = e.rd;
+                                    fp_wr_val = fp_res;
+                                    fs_dirty  = 1'b1;
+                                end
+                                cm_value[i] = fp_res;
                             end
                             stop = 1'b1;
                         end
@@ -700,6 +794,10 @@ module rob_640
             csr_mtval    <= '0;
             csr_mcycle   <= '0;
             csr_minstret <= '0;
+            csr_frm      <= '0;
+            csr_fflags   <= '0;
+            st_fs        <= 2'd0;
+            for (int k = 0; k < 32; k++) fpr[k] <= '0;
         end else begin
             int unsigned n_disp;
 
@@ -734,6 +832,7 @@ module rob_640
                     n.inst    = u.inst;
                     n.is_c    = u.is_c;
                     n.craw    = u.craw;
+                    n.is_fp   = u.is_fp;
                     if (u.cls == C_IWALK) n.result = u.imm;
                     n.fused   = u.fused;
                     n.inst2   = u.inst2;
@@ -799,9 +898,16 @@ module rob_640
             // ---- CSRs and traps
             csr_mcycle   <= csr_mcycle + 64'd1;
             csr_minstret <= csr_minstret + 64'(n_inst);
+            if (fp_wr) fpr[fp_wr_idx] <= fp_wr_val;
+            csr_fflags <= csr_fflags | fflags_set;
+            if (fs_dirty) st_fs <= 2'd3;
             if (csr_we) begin
                 case (csr_addr)
+                    12'h001: begin csr_fflags <= csr_wval[4:0]; st_fs <= 2'd3; end
+                    12'h002: begin csr_frm <= csr_wval[2:0];    st_fs <= 2'd3; end
+                    12'h003: begin csr_fflags <= csr_wval[4:0]; csr_frm <= csr_wval[7:5]; st_fs <= 2'd3; end
                     12'h300: begin
+                        st_fs   <= csr_wval[14:13];
                         st_sie  <= csr_wval[1];
                         st_mie  <= csr_wval[3];
                         st_spie <= csr_wval[5];
@@ -816,6 +922,7 @@ module rob_640
                         st_tsr  <= csr_wval[22];
                     end
                     12'h100: begin
+                        st_fs   <= csr_wval[14:13];
                         st_sie  <= csr_wval[1];
                         st_spie <= csr_wval[5];
                         st_spp  <= csr_wval[8];
@@ -903,8 +1010,10 @@ module rob_640
                         brv_commit(int'(hart_id_i), e.pc + 64'd4, e.inst2, 1, int'(e.rd), cm_value[i], 0, 0);
                     end else begin
                         brv_commit(int'(hart_id_i), e.pc, e.is_c ? {16'd0, e.craw} : e.inst,
-                                   e.has_rd ? 1 : 0, int'(e.rd), cm_value[i],
+                                   (e.has_rd || (i == 0 && fp_wr)) ? 1 : 0,
+                                   (i == 0 && fp_wr) ? 32 + int'(fp_wr_idx) : int'(e.rd), cm_value[i],
                                    (e.cls inside {C_LOAD, C_STORE, C_AMO}) ? e.result : 64'd0,
+                                   (e.cls == C_STORE && e.is_fp) ? fpr[e.inst[24:20]] :
                                    (e.cls inside {C_STORE, C_AMO}) ? e.sdata : 64'd0);
                     end
                 end
